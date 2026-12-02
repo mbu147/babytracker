@@ -241,6 +241,41 @@ automation:
 
 ---
 
+## Live Updates
+
+The web app keeps one event stream open, so a change made on one device shows on the others without waiting for the next poll.
+
+```
+GET /api/events
+```
+
+This is a Server-Sent Events stream for browser sessions. It is signed in by either of:
+
+- the `refresh_token` cookie set at login, or
+- the access token, as `Authorization: Bearer <access_token>`, for a browser that has no cookie that still counts. Inside the Home Assistant ingress panel the cookie is often missing.
+
+The cookie is looked at first. An API token (`Authorization: Token`) is not accepted, and a request with neither gets `401`.
+
+A stream signed in by access token ends when that token expires. The client then renews the token as for any other request and opens the stream again. A stream signed in by the cookie stays open.
+
+An `EventSource` cannot send an `Authorization` header, so a client that signs in by token reads the stream with `fetch` instead, as the web app does, and reconnects by itself.
+
+The messages carry no data:
+
+```
+data: {"connected":true}
+
+data: {"changed":true}
+```
+
+`connected` is sent once each time a stream opens. `changed` follows a successful write (`POST`, `PUT`, `PATCH` or `DELETE` answered with a 2xx status), except signing in and token refreshes, display commands and first-boot setup.
+
+Who receives it depends on what was written. A change to one child's data goes to the screens of the users who can see that child, admins included. A change that is not tied to one child (settings, users, tags, gallery photos, the list of children) goes to everyone. The message does not say what changed: the client refetches through the normal endpoints, which apply its permissions as usual. Writes in quick succession may arrive as one message, and a comment line (`: keep-alive`) is sent every 25 seconds.
+
+The stream is an addition to polling, not a replacement. A client that cannot open it or that loses it is as fresh as its poll interval. After a stream has been reopened, a client should refetch once, because changes made in between were not announced to it.
+
+---
+
 ## Data Endpoints
 
 All data endpoints follow the same pattern and return paginated responses:
@@ -316,7 +351,9 @@ Body (create):
 Types: `breast milk`, `formula`, `fortified breast milk`, `solid food`
 Methods: `bottle`, `left breast`, `right breast`, `both breasts`, `parent fed`, `self fed`
 
-With timer: send `{"child": 1, "type": "...", "method": "...", "timer": 5}` — the timer's start time is used, current time is the end, and the timer is deleted.
+A feed on `both breasts` can also say how long each side took: `left_seconds` and `right_seconds`, whole numbers of zero or more, or `null`. Either can be given without the other. They are kept for that method only: on a feed given any other way they are saved as `null`, and changing a feed's method away from `both breasts` clears them. They are not checked against `start` and `end`; a feed can have had breaks in it.
+
+With timer: send `{"child": 1, "type": "...", "method": "...", "timer": 5}` — the timer's start time is used, current time is the end, and the timer is deleted. The timer has to be the same child's; another child's is answered like one that does not exist (400). The same holds for sleep and tummy time.
 
 ### Sleep
 
@@ -416,7 +453,15 @@ PATCH  /api/pumping/{id}/      Update
 DELETE /api/pumping/{id}/      Delete
 ```
 
-Body: `{child, start, end, amount}`
+Body: `{child, start, end, amount, amount_left, amount_right}`
+
+`amount` is the session's total. A session can instead say what each breast gave, in `amount_left` and `amount_right` (zero or more, or `null`; either can be given alone). The total is then their sum, worked out by the server:
+
+- **Create:** with a side in the body, `amount` is the sum of the sides and any `amount` sent is ignored.
+- **Update with a side:** the sides are as the body leaves them (one that is not mentioned keeps its value, `null` clears one) and `amount` becomes their sum. With both sides cleared, `amount` is what the body says, or stays as it was.
+- **Update with `amount` alone:** if the session has sides and the new amount is not their sum, the sides are cleared, since they would no longer add up to it.
+
+Everything that reads a session (the charts, the milk stock) reads `amount`, so nothing else changes for a session logged this way.
 
 ### Uneaten milk
 
@@ -586,6 +631,8 @@ Types: `all`, `feedings`, `sleep`, `changes`, `tummy_times`, `weight`, `height`,
 
 Returns a CSV file download.
 
+The feedings table ends with `Left Duration` and `Right Duration` (`HH:MM:SS`), and the pumping table with `Left Amount` and `Right Amount`; they are empty for an entry that doesn't record its two sides. They come after the columns that were already there, which keep their positions.
+
 ---
 
 ## User Management (admin only)
@@ -618,6 +665,8 @@ DELETE /api/roles/{id}/                Delete custom role
 Predefined roles: `parent` (full write), `caregiver` (write daily, read measurements), `viewer` (read only)
 
 Permission levels: `none`, `read`, `write`
+
+A user who is not an admin needs `write` on a feature, for the child concerned, to create, change or delete its entries. For a create that is the child in the request body, whatever else the request names; for a change or a delete it is the child the entry belongs to. A request without that access is answered with 403.
 
 Features: `feeding`, `sleep`, `diaper`, `tummy`, `temp`, `weight`, `height`, `headcirc`, `pumping`, `bmi`, `medication`, `milestone`, `note`, `photo`
 
@@ -1001,12 +1050,12 @@ What is imported:
 
 | Nara row type | Imported as |
 |---|---|
-| Breastfeed | Feeding (left, right, or both breasts) lasting the recorded left + right seconds; untimed feeds take the side from Begin/End Side |
+| Breastfeed | Feeding (left, right, or both breasts) lasting the recorded left + right seconds; a feed timed on both keeps how long each side took. Untimed feeds take the side from Begin/End Side |
 | Bottle Feed | Bottle feeding. A mixed bottle with both shares becomes two feedings (breast milk and formula); with one share and a total at least 1 mL larger, the other share is the difference |
 | Combo Feed | A breastfeed plus a bottle feeding (one or two, as above); a half with nothing recorded is left out |
 | Solid Feed | Solid food feeding, saved as "parent fed" (Nara doesn't record who fed), with the foods, their tags and the meal in the notes |
 | Diaper | Diaper change (wet/solid, color; texture, other colors, blowout and rash in the notes). A dry check becomes a note, since diapers here are wet and/or solid |
-| Pump | Pumping session (Nara's total, else left + right). Its note becomes a separate note, since pumping has none; a Pump row with nothing recorded but a note becomes just a note |
+| Pump | Pumping session (Nara's total, else left + right). What each side gave is kept when the two add up to the total, give or take the rounding of a unit conversion, and the total is then exactly their sum; sides that contradict Nara's total are left out. Its note becomes a separate note, since pumping has none; a Pump row with nothing recorded but a note becomes just a note |
 | Sleep | Sleep. Nara doesn't mark naps, so sleeps starting 07:00–19:00 local time and shorter than 4 hours are saved as naps |
 | Growth | Weight, height and head circumference, dated in the row's time zone, rounded to 0.01 (weight) and 0.1 (lengths) |
 | Medical | Medications (`Name, 2.5 (ML)` is split into name, dosage and unit; each line of the cell becomes one medication) and temperature (30–45 °C); a Medical row with only a note becomes a note |
@@ -1099,12 +1148,12 @@ What is imported:
 
 | File | Imported as |
 |---|---|
-| `<Baby>_nursing.csv` | Breast milk feeding lasting left + right minutes (else the total); the method is left, right or both breasts from the timed sides, else from Start side |
+| `<Baby>_nursing.csv` | Breast milk feeding lasting left + right minutes (else the total); the method is left, right or both breasts from the timed sides, else from Start side. A feed timed on both keeps how long each side took |
 | `<Baby>_expressed.csv`, `<Baby>_formula.csv` | Bottle feeding of breast milk or formula with its amount |
 | `<Baby>_sleep.csv` | Sleep. Naps aren't marked, so sleeps starting 07:00–19:00 local time and shorter than 4 hours are saved as naps |
 | `<Baby>_diaper.csv` | Diaper change: Wet, Dirty (solid) or Mixed (both). A Dry status becomes a note |
 | `<Baby>_growth.csv` | Weight, height and head circumference, dated in `timezone`, rounded to 0.01 (weight) and 0.1 (lengths) |
-| `pump.csv` | Pumping session lasting the total minutes (else left + right), with the total amount (else left + right). Its note becomes a separate note |
+| `pump.csv` | Pumping session lasting the total minutes (else left + right), with the total amount (else left + right). What each side gave is kept when the two add up to the total, as for Nara. Its note becomes a separate note |
 
 The formats were worked out from one sample export; the app publishes no specification. Only the files above are imported.
 
@@ -1128,6 +1177,42 @@ Content-Type: application/json
 
 {"new_password": "new"}
 ```
+
+---
+
+## Interface choice
+
+Each user can have a preferred UI, stored on their account. The value is the id of a UI the web app ships (such as `full` or `simple`); an empty string means the default. The server stores any well-formed id (lowercase letters, digits and hyphens, at most 32 characters) and the web app falls back to its default for an id it does not have. A device can override the account's choice locally; that override is kept in the browser and never sent to the server.
+
+`GET /api/users/me` and `GET /api/users/` include the value as `ui`.
+
+Set your own:
+```
+PUT /api/users/me/ui
+Content-Type: application/json
+
+{"ui": "full"}
+```
+
+Set another user's (admin only):
+```
+PUT /api/users/{id}/ui
+Content-Type: application/json
+
+{"ui": ""}
+```
+
+Both return `{"ui": "..."}`. A malformed id is a 400; an unknown user is a 404.
+
+An admin can also set one default for the whole installation. It applies to every account whose own `ui` is empty, so everyone can be moved to another UI without changing each user:
+```
+PUT /api/settings/ui
+Content-Type: application/json
+
+{"ui": "simple"}
+```
+
+It returns `{"ui": "..."}`; an empty string clears it. `GET /api/users/me` includes the current value as `default_ui` (empty when none is set). The web app picks, in order: the device's own override, the account's `ui`, `default_ui`, then the default it was built with.
 
 ---
 

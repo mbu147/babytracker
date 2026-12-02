@@ -24,6 +24,11 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.Logging)
 
+	// Live updates: any successful write wakes the open screens.
+	liveH := handlers.NewLiveHandler(db, cfg)
+	cfg.LiveSubs = liveH // main.go will call CloseAll() at shutdown
+	r.Use(liveH.Middleware)
+
 	// Handlers
 	authH := handlers.NewAuthHandler(db, cfg)
 	oidcH := handlers.NewOIDCHandler(db, cfg, authH)
@@ -129,6 +134,10 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 
 	// SSE for display state changes (uses cookie auth, EventSource can't send headers)
 	r.Get("/api/display/events", displayH.Events)
+
+	// SSE telling open screens to refetch after a change (the same cookie, or
+	// the access token for a browser that has no cookie)
+	r.Get("/api/events", liveH.Events)
 
 	// Protected API routes (with 1MB body limit for JSON endpoints)
 	r.Group(func(r chi.Router) {
@@ -306,6 +315,9 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 			r.Post("/api/users/{id}/access", usersH.GrantAccess)
 			r.Delete("/api/users/{userId}/access/{childId}", usersH.RevokeAccess)
 			r.Put("/api/users/{id}/password", usersH.ResetPassword)
+			r.Put("/api/users/{id}/ui", usersH.SetUserUI)
+			// The UI for every account without a choice of its own.
+			r.Put("/api/settings/ui", usersH.SetDefaultUI)
 
 			// Roles
 			r.Get("/api/roles/", usersH.ListRoles)
@@ -325,6 +337,7 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 		r.Get("/api/users/me", usersH.GetCurrentUserAccess)
 		r.Post("/api/auth/oidc/link", oidcH.Link)
 		r.Put("/api/users/me/password", usersH.ChangeOwnPassword)
+		r.Put("/api/users/me/ui", usersH.SetOwnUI)
 
 		r.Delete("/api/{entityType}/{id}/photo", mediaH.DeleteEntryPhoto)
 
