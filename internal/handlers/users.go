@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -16,10 +19,12 @@ import (
 
 type UsersHandler struct {
 	db *sqlx.DB
+	// auth starts the session that replaces the ones a password change ends.
+	auth *AuthHandler
 }
 
-func NewUsersHandler(db *sqlx.DB) *UsersHandler {
-	return &UsersHandler{db: db}
+func NewUsersHandler(db *sqlx.DB, auth *AuthHandler) *UsersHandler {
+	return &UsersHandler{db: db, auth: auth}
 }
 
 func (h *UsersHandler) requireAdmin(r *http.Request) bool {
@@ -85,7 +90,10 @@ func (h *UsersHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash, err := crypto.HashPassword(req.Password)
+	hash, err := crypto.HashPassword(r.Context(), req.Password)
+	if passwordBusy(w, err) {
+		return
+	}
 	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to hash password")
 		return
@@ -97,6 +105,7 @@ func (h *UsersHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	audit(r, "account created", "user_id", user.ID, "username", user.Username, "admin", user.IsAdmin)
 	pagination.WriteJSON(w, http.StatusCreated, user)
 }
 
@@ -119,9 +128,13 @@ func (h *UsersHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := models.DeleteUser(h.db, id); err != nil {
+	user, err := models.DeleteUser(h.db, id)
+	if err != nil {
 		pagination.WriteError(w, http.StatusBadRequest, "cannot delete this user")
 		return
+	}
+	if user != nil {
+		audit(r, "account deleted", "user_id", user.ID, "username", user.Username)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -151,28 +164,56 @@ func (h *UsersHandler) ChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	valid, err := crypto.VerifyPassword(req.CurrentPassword, user.PasswordHash)
+	// The current password is a guess like any other, on the same budget as
+	// signing in: a session is not a licence to try passwords.
+	allowed, forgive := h.auth.passwordAttempt(r, user.Username)
+	if !allowed {
+		w.Header().Set("Retry-After", "60")
+		pagination.WriteError(w, http.StatusTooManyRequests, "too many attempts at the current password")
+		return
+	}
+	valid, err := crypto.VerifyPassword(r.Context(), req.CurrentPassword, user.PasswordHash)
+	if passwordBusy(w, err) {
+		forgive()
+		return
+	}
 	if err != nil || !valid {
+		slog.Warn("password change refused: wrong current password", "username", user.Username, "ip", middleware.ClientIP(r))
 		pagination.WriteError(w, http.StatusUnauthorized, "current password is incorrect")
 		return
 	}
+	forgive()
 
-	hash, err := crypto.HashPassword(req.NewPassword)
+	hash, err := crypto.HashPassword(r.Context(), req.NewPassword)
+	if passwordBusy(w, err) {
+		return
+	}
 	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}
 
-	_, err = h.db.Exec(`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`, hash, userID)
+	// Every session of the account ends with the old password, on every
+	// device, this one included.
+	user, err = models.SetUserPassword(h.db, userID, hash)
 	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to update password")
 		return
 	}
+	audit(r, "password changed", "user_id", user.ID, "username", user.Username)
+	h.passwordChanged(w, r, user, "password changed")
+}
 
-	// Invalidate all refresh tokens so other sessions are logged out
-	models.DeleteUserRefreshTokens(h.db, userID)
-
-	pagination.WriteJSON(w, http.StatusOK, map[string]string{"status": "password changed"})
+// passwordChanged answers a request that changed the caller's own password.
+// The change ended the session the request was made with, so the answer
+// carries a new one, in the shape of a sign-in. An API token is not a session
+// and goes on working: its caller gets the plain status.
+func (h *UsersHandler) passwordChanged(w http.ResponseWriter, r *http.Request, user *models.User, status string) {
+	if _, _, viaToken := middleware.APIToken(r.Context()); viaToken || h.auth == nil {
+		pagination.WriteJSON(w, http.StatusOK, map[string]string{"status": status})
+		return
+	}
+	h.auth.issueTokens(w, r, user)
 }
 
 type resetPasswordRequest struct {
@@ -202,20 +243,31 @@ func (h *UsersHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash, err := crypto.HashPassword(req.NewPassword)
+	hash, err := crypto.HashPassword(r.Context(), req.NewPassword)
+	if passwordBusy(w, err) {
+		return
+	}
 	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}
 
-	_, err = h.db.Exec(`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`, hash, id)
+	// Every session of that account ends: whoever had the old password, or a
+	// device signed in with it, is out at once.
+	user, err := models.SetUserPassword(h.db, id, hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		pagination.WriteError(w, http.StatusNotFound, "user not found")
+		return
+	}
 	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to reset password")
 		return
 	}
-
-	models.DeleteUserRefreshTokens(h.db, id)
-
+	audit(r, "password reset", "user_id", user.ID, "username", user.Username)
+	if id == middleware.GetUserID(r.Context()) {
+		h.passwordChanged(w, r, user, "password reset")
+		return
+	}
 	pagination.WriteJSON(w, http.StatusOK, map[string]string{"status": "password reset"})
 }
 
@@ -331,6 +383,7 @@ func (h *UsersHandler) GrantAccess(w http.ResponseWriter, r *http.Request) {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to grant access")
 		return
 	}
+	audit(r, "child access granted", "user_id", userID, "child_id", req.ChildID, "role_id", req.RoleID)
 
 	access, _ := models.GetUserChildAccess(h.db, userID)
 	pagination.WriteJSON(w, http.StatusOK, access)
@@ -354,9 +407,13 @@ func (h *UsersHandler) RevokeAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := models.RevokeChildAccess(h.db, userID, childID); err != nil {
+	revoked, err := models.RevokeChildAccess(h.db, userID, childID)
+	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to revoke access")
 		return
+	}
+	if revoked {
+		audit(r, "child access revoked", "user_id", userID, "child_id", childID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -403,6 +460,10 @@ func (h *UsersHandler) CreateRole(w http.ResponseWriter, r *http.Request) {
 		pagination.WriteError(w, http.StatusBadRequest, "name is required")
 		return
 	}
+	if err := models.CheckRolePermissions(req.Permissions); err != nil {
+		pagination.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	role, err := models.CreateRole(h.db, req.Name, req.Description)
 	if err != nil {
@@ -413,6 +474,7 @@ func (h *UsersHandler) CreateRole(w http.ResponseWriter, r *http.Request) {
 	if len(req.Permissions) > 0 {
 		models.SetRolePermissions(h.db, role.ID, req.Permissions)
 	}
+	audit(r, "role created", "role_id", role.ID, "name", role.Name, "permissions", req.Permissions)
 
 	perms, _ := models.GetRolePermissions(h.db, role.ID)
 	pagination.WriteJSON(w, http.StatusCreated, models.RoleWithPermissions{
@@ -444,12 +506,46 @@ func (h *UsersHandler) UpdateRolePermissions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if err := models.SetRolePermissions(h.db, roleID, req.Permissions); err != nil {
+	role, err := models.GetRole(h.db, roleID)
+	if errors.Is(err, sql.ErrNoRows) {
+		pagination.WriteError(w, http.StatusNotFound, "role not found")
+		return
+	}
+	if err != nil {
+		pagination.WriteError(w, http.StatusInternalServerError, "failed to update permissions")
+		return
+	}
+	stored, err := models.GetRolePermissions(h.db, roleID)
+	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to update permissions")
 		return
 	}
 
-	role, _ := models.GetRole(h.db, roleID)
+	// Only what differs from what the role has is looked at: the settings
+	// screen sends every permission back, and a role may still hold a feature
+	// name that was saved before names were checked.
+	changes := make(map[string]string, len(req.Permissions))
+	for feature, level := range req.Permissions {
+		changes[feature] = level
+	}
+	for _, perm := range stored {
+		if changes[perm.Feature] == perm.AccessLevel {
+			delete(changes, perm.Feature)
+		}
+	}
+	if err := models.CheckRolePermissions(changes); err != nil {
+		pagination.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if len(changes) > 0 {
+		if err := models.SetRolePermissions(h.db, roleID, changes); err != nil {
+			pagination.WriteError(w, http.StatusInternalServerError, "failed to update permissions")
+			return
+		}
+		audit(r, "role permissions changed", "role_id", roleID, "name", role.Name, "permissions", changes)
+	}
+
 	perms, _ := models.GetRolePermissions(h.db, roleID)
 	pagination.WriteJSON(w, http.StatusOK, models.RoleWithPermissions{
 		Role:        *role,
@@ -469,9 +565,13 @@ func (h *UsersHandler) DeleteRole(w http.ResponseWriter, r *http.Request) {
 		pagination.WriteError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	if err := models.DeleteRole(h.db, id); err != nil {
+	role, err := models.DeleteRole(h.db, id)
+	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "failed to delete role")
 		return
+	}
+	if role != nil {
+		audit(r, "role deleted", "role_id", role.ID, "name", role.Name)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -6,6 +6,10 @@ Base URL: `https://<host>/api` (production — default port 443)
 > ingress proxy. External clients should use the HA-provided URL, not
 > the internal port.
 
+Paths are exact, trailing slash included. A path the API does not have is
+answered with a 404 and `{"error": "not found"}`, and one it has for other
+methods with a 405 and an `Allow` header.
+
 ## Authentication
 
 All API endpoints require authentication. Two methods are supported:
@@ -33,7 +37,9 @@ Use in requests:
 Authorization: Bearer <access_token>
 ```
 
-The access token lasts an hour. Renew it with:
+The access token lasts an hour, or until the account is deleted or its password
+changes: every request is checked against the account as it is now, so a change
+of role or admin status applies at once. Renew it with:
 
 ```
 POST /api/auth/refresh
@@ -75,14 +81,19 @@ ignored** — the cookie works there and is `HttpOnly`, which is worth keeping.
 
 #### Rate limits
 
-`/api/auth/login` allows 10 attempts per minute **per account**, and
-`/api/auth/refresh` 30 per minute **per user**. They are deliberately not keyed
-by IP: under ingress every request arrives from the Supervisor's proxy, so an
-IP-keyed limit is a single allowance shared by the entire household. Coarser
-per-address ceilings still apply as flood guards.
+`/api/auth/login` allows 10 failed attempts per minute **per account and client
+address**, and 50 per account from all addresses together; a successful sign-in
+is not counted. `/api/auth/refresh` allows 30 per minute **per user**. Neither
+is keyed by IP alone: under ingress, and behind a reverse proxy that
+`TRUSTED_PROXIES` does not list, every request arrives from one address, so an
+IP-keyed limit is a single allowance shared by the entire household. There the
+sign-in limit is simply the account's. Coarser per-address ceilings still apply
+as flood guards.
 
 Exceeding a limit returns `429` with a `Retry-After` header. A `429` is a
-transient condition — **only `401` means the session is gone.**
+transient condition — **only `401` means the session is gone.** So is a `503`
+with `Retry-After` from an endpoint that takes a password: only a few passwords
+are checked at a time, and this one did not get its turn.
 
 ### API Token (for integrations)
 
@@ -103,7 +114,15 @@ Use in requests:
 Authorization: Token <token>
 ```
 
-Permissions: `read` (GET only) or `read_write` (all methods).
+A token acts as the user who created it, within its permissions:
+
+| Permission | Allows |
+|---|---|
+| `read` (default) | `GET` requests, including the lists of backups and backup destinations |
+| `read_write` | Also creating, changing and deleting entries, children, tags and photos, controlling the display, starting a backup, and registering webhooks |
+| `admin` | Everything its owner can do: also users, roles, API tokens, backup downloads, deletion and restore, backup destinations, imports, settings and system controls |
+
+Any other value is refused with `400`.
 
 ---
 
@@ -309,7 +328,9 @@ GET    /api/children/          List children
 POST   /api/children/          Create child (admin only)
 PATCH  /api/children/{id}/     Update child (admin only)
 DELETE /api/children/{id}/     Delete child (admin only)
-POST   /api/children/{id}/photo  Upload child photo
+POST   /api/children/{id}/photo  Upload the child's picture (admin only)
+PUT    /api/children/{id}/photo  Use a photo already in the gallery: {"filename": "..."} (admin only)
+DELETE /api/children/{id}/photo  Remove the child's picture (admin only)
 ```
 
 Body (create/update):
@@ -318,13 +339,13 @@ Body (create/update):
   "first_name": "Lily",
   "last_name": "",
   "birth_date": "2024-06-01",
-  "sex": "female",
-  "picture": ""
+  "sex": "female"
 }
 ```
 
 Fields:
 - `sex`: `"male"`, `"female"`, or `null`. Required for WHO growth percentile charts. Nullable.
+- `picture` (read-only): file name of the child's picture, set through the photo endpoints above. A picture that gets replaced stays in the child's gallery.
 
 ### Feedings
 
@@ -572,11 +593,15 @@ photos=@photo2.jpg
 
 Date is extracted from EXIF metadata automatically. Falls back to today if no EXIF data.
 
+Uploaded files must be JPEG, PNG, WebP or GIF, judged by their content, and at most 10 MB each (5 MB for entry and child photos). The server picks the stored file name; the response carries it.
+
 ```
 GET    /api/photos/            List standalone photos
 PATCH  /api/photos/{id}/       Update caption/date
-DELETE /api/photos/{id}/       Delete photo and file
+DELETE /api/photos/{id}/       Delete photo
 ```
+
+`DELETE` removes the photo and its file when the caller has `photo: write` on every child it is tagged with (or is an admin). A caller who has it on only some of them takes the photo out of those children's galleries; it stays for the others.
 
 ### Entry photos
 
@@ -595,12 +620,16 @@ Remove a photo from an entry:
 DELETE /api/{entity_type}/{id}/photo
 ```
 
+The `photo` field of an entry is read-only in create and update bodies.
+
 ### Photo gallery
 
 Returns all photos (standalone + entry photos) for a child:
 ```
 GET /api/gallery/?child=1
 ```
+
+Tagging is `POST /api/gallery/tag`, described under Photo Gallery further down.
 
 ### Serving photos
 
@@ -610,7 +639,18 @@ GET /api/media/photos/{filename}?size=thumb
 GET /api/media/photos/{filename}?size=medium
 ```
 
-Requires authentication via refresh token cookie or Authorization header.
+Requires authentication via refresh token cookie or Authorization header. `{filename}` is the URL-encoded name of an image file in the photos directory; files in subdirectories are not served.
+
+Who can fetch a photo (admins can fetch all):
+
+| Photo | Needs |
+|---|---|
+| Attached to an entry | The entry's feature, or `photo`, on the entry's child |
+| A child's picture | Any role on that child |
+| Tagged with children | `photo` on one of them |
+| Not attached to anything (e.g. copied into the photos directory) | `photo` on any child |
+
+A file the app stored itself that is no longer attached to anything is visible to admins only.
 
 The optional `?size=` parameter returns a cached resized JPEG:
 - `thumb` — longest edge 300 px (used by the gallery grid)
@@ -629,7 +669,7 @@ GET /api/export/csv?child=1&type=all
 
 Types: `all`, `feedings`, `sleep`, `changes`, `tummy_times`, `weight`, `height`, `head_circumference`, `temperature`, `pumping`, `milk_waste`, `medications`, `milestones`
 
-Returns a CSV file download.
+Returns a CSV file download. Each type needs `read` on its feature for the child (403 otherwise); `all` holds the types the caller may read.
 
 The feedings table ends with `Left Duration` and `Right Duration` (`HH:MM:SS`), and the pumping table with `Left Amount` and `Right Amount`; they are empty for an entry that doesn't record its two sides. They come after the columns that were already there, which keep their positions.
 
@@ -668,7 +708,11 @@ Permission levels: `none`, `read`, `write`
 
 A user who is not an admin needs `write` on a feature, for the child concerned, to create, change or delete its entries. For a create that is the child in the request body, whatever else the request names; for a change or a delete it is the child the entry belongs to. A request without that access is answered with 403.
 
+Reading needs `read` on the feature. A list requested without `?child=` holds the entries of the children the caller has that for; with `?child=`, a child without it is answered with 403.
+
 Features: `feeding`, `sleep`, `diaper`, `tummy`, `temp`, `weight`, `height`, `headcirc`, `pumping`, `bmi`, `medication`, `milestone`, `note`, `photo`
+
+A role is given levels for these features only: another feature name or level is answered with 400, and an update of a role that does not exist with 404.
 
 ---
 
@@ -681,7 +725,9 @@ PATCH  /api/webhooks/{id}/     Update
 DELETE /api/webhooks/{id}/     Delete
 ```
 
-`events` is `*` (all) or a comma-separated list of exact event names (see below). `secret` must be ≥16 chars — it's the HMAC-SHA256 key used to sign every delivery.
+`events` is `*` (all) or a comma-separated list of exact event names (see below). `secret` must be ≥16 chars — it's the HMAC-SHA256 key used to sign every delivery. It is stored encrypted like backup destination credentials; a webhook restored from a backup of an installation with a different JWT secret gets no deliveries until its secret is set again.
+
+A webhook registered with an API token that has no `admin` permission belongs to that token (`api_token_id`): the token lists and changes only its own webhooks, and they are deleted with the token and get no events once it has expired.
 
 ### Event delivery
 
@@ -717,6 +763,8 @@ if not hmac.compare_digest(request.headers["X-Webhook-Signature"], expected):
 
 - Fire-and-forget from the HTTP handler — delivery is asynchronous on a bounded in-process queue.
 - 5 second per-request timeout.
+- `url` must be `http://` or `https://`. Deliveries go to public and private-network addresses. A URL that leads to the server itself (loopback) or to a link-local address is refused when it is saved, or gets no deliveries if a host name leads there, unless `WEBHOOK_ALLOW` lists the address.
+- Redirects are not followed; a `3xx` response counts as a failed delivery.
 - Retries: 3 attempts total on failure, backing off 1s / 5s / 25s.
 - After all retries exhaust, the row's `last_status_code` is updated with the last non-2xx code (or `0` on connection failure) and the event is dropped.
 - If the queue fills up (unusual — 256-slot buffer), events are dropped with a warning log rather than blocking the HTTP handler. The HA integration's polling fallback catches any missed events.
@@ -880,7 +928,14 @@ Optional fields (both modes):
 - `passphrase=<string>` — required for encrypted backups.
 - `wipe_photos=true` — also delete photo files in `DATA_DIR/photos` that aren't in the backup. Default is `false` (safe for shared `MEDIA_PATH` setups, e.g. Home Assistant media).
 
-Restore wipes and recreates the `public` schema before applying the dump (single transaction, `ON_ERROR_STOP=1`).
+The archive is checked as a whole before anything changes. The `public` schema is then dropped, recreated and refilled from the dump in a single transaction (psql restricted mode, `ON_ERROR_STOP=1`), the photos are written, and every session is signed out.
+
+| Status | Meaning |
+|--------|---------|
+| `400` | Not a backup archive, or a wrong or missing passphrase |
+| `409` | Another restore is running |
+| `507` | Not enough free disk space for the photos |
+| `500` | The restore failed; details are in the server log |
 
 ### First-boot restore (no auth)
 
@@ -892,7 +947,7 @@ backup=<file>
 [passphrase=<string>]
 ```
 
-Available only when no user accounts exist (returns 403 once any user is created). Used by the first-boot screen so a backup can be restored before signing in. Rate-limited to 3 requests/minute.
+Available only until the instance has its first account (403 from then on, even if the accounts are removed later). Used by the first-boot screen so a backup can be restored before signing in. Existing photo files are never deleted here. Rate-limited to 3 requests/minute.
 
 ### Backup destinations (admin only)
 
@@ -936,7 +991,7 @@ A destination row:
 
 Passwords, stored passphrases, S3 access/secret keys, and raw pinned-certificate PEMs are never returned in `GET` responses — only the boolean `password_set` / `passphrase_saved` / `s3_access_key_id_set` / `s3_secret_access_key_set` flags and the certificate metadata needed to display the pinned cert (fingerprint, subject, expiry).
 
-Secret fields are **encrypted at rest** in the database using a key derived from the server's JWT secret (see `internal/crypto/secrets.go`). A leaked DB dump alone is not enough to recover these credentials — the `.jwt_secret` file on the host is also required.
+Passwords, saved passphrases and S3 keys are **encrypted at rest** in the database using a key derived from the server's JWT secret (see `internal/crypto/secrets.go`). A leaked DB dump alone is not enough to recover them — the `.jwt_secret` file on the host is also required. Restored onto an installation with a different JWT secret they cannot be read; a saved passphrase then reports `passphrase_saved: false` until it is saved again.
 
 `POST` / `PATCH` request body shape:
 
@@ -1178,6 +1233,10 @@ Content-Type: application/json
 {"new_password": "new"}
 ```
 
+Either one signs the account out everywhere: its refresh tokens are deleted and its access tokens are refused from then on. When the password is the caller's own, the response is a new session in the shape of a login response (and sets the `refresh_token` cookie), so the device the change was made on stays signed in. API tokens are not affected.
+
+A wrong `current_password` counts as a failed sign-in for the account (see [Rate limits](#rate-limits)).
+
 ---
 
 ## Interface choice
@@ -1224,13 +1283,15 @@ Aggregated view of all photos (standalone + entry-attached) for a child:
 GET /api/gallery/?child=1
 ```
 
-Tag a photo with a child:
+Set the children a photo is tagged with:
 ```
 POST /api/gallery/tag
 Content-Type: application/json
 
-{"filename": "photo-abc123.jpg", "child_id": 1}
+{"filename": "photo-1-9f2c4e6a8b0d1f35.jpg", "child_ids": [1, 2]}
 ```
+
+`child_ids` is the complete list the photo should end up with; the response returns the resulting list. Non-admins need `photo: write` on every child they add or remove (other tags are left as they are), and on at least one child the photo already belongs to — unless it is not attached to anything yet.
 
 ---
 

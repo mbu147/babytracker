@@ -1,6 +1,8 @@
 package models
 
 import (
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -71,10 +73,12 @@ func CreateRole(db *sqlx.DB, name, description string) (*Role, error) {
 	return &role, err
 }
 
-func DeleteRole(db *sqlx.DB, id int) error {
+// DeleteRole removes a custom role and returns it, or nil when id is not a
+// custom role.
+func DeleteRole(db *sqlx.DB, id int) (*Role, error) {
 	// Don't allow deleting system roles
-	_, err := db.Exec(`DELETE FROM roles WHERE id = $1 AND is_system = FALSE`, id)
-	return err
+	var role Role
+	return removed(&role, db.Get(&role, `DELETE FROM roles WHERE id = $1 AND is_system = FALSE RETURNING *`, id))
 }
 
 func GetRolePermissions(db *sqlx.DB, roleID int) ([]RolePermission, error) {
@@ -97,6 +101,26 @@ func SetRolePermission(db *sqlx.DB, roleID int, feature, accessLevel string) err
 		roleID, feature, accessLevel,
 	)
 	return err
+}
+
+// Features are the names a role's permissions are keyed by.
+var Features = []string{
+	"feeding", "sleep", "diaper", "tummy", "temp", "weight", "height",
+	"headcirc", "pumping", "bmi", "medication", "milestone", "note", "photo",
+}
+
+// CheckRolePermissions reports an entry of a feature → access level map that
+// is not a permission a role can have.
+func CheckRolePermissions(perms map[string]string) error {
+	for feature, level := range perms {
+		if !slices.Contains(Features, feature) {
+			return fmt.Errorf("unknown feature %q", feature)
+		}
+		if level != "none" && level != "read" && level != "write" {
+			return fmt.Errorf("access level for %s must be none, read or write", feature)
+		}
+	}
+	return nil
 }
 
 func SetRolePermissions(db *sqlx.DB, roleID int, perms map[string]string) error {
@@ -161,12 +185,18 @@ func GrantChildAccess(db *sqlx.DB, userID, childID, roleID int) error {
 	return err
 }
 
-func RevokeChildAccess(db *sqlx.DB, userID, childID int) error {
-	_, err := db.Exec(
+// RevokeChildAccess takes a user's access to a child away, and reports
+// whether the user had any.
+func RevokeChildAccess(db *sqlx.DB, userID, childID int) (bool, error) {
+	res, err := db.Exec(
 		`DELETE FROM user_children WHERE user_id = $1 AND child_id = $2`,
 		userID, childID,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // CheckAccess returns the access level for a user+child+feature combination.
@@ -205,6 +235,31 @@ func GetAccessibleChildIDs(db *sqlx.DB, userID int) ([]int, error) {
 
 	var ids []int
 	err := db.Select(&ids, `SELECT child_id FROM user_children WHERE user_id = $1`, userID)
+	return ids, err
+}
+
+// GetReadableChildIDs returns the children for which a user may read one
+// feature (see TableFeature): the scope of a listing of that feature's
+// entries. Admins get all children.
+//
+// GetAccessibleChildIDs is not that scope. It says which children a user has
+// been given any role for, and a role need not include every feature.
+func GetReadableChildIDs(db *sqlx.DB, userID int, feature string) ([]int, error) {
+	var isAdmin bool
+	db.Get(&isAdmin, `SELECT is_admin FROM users WHERE id = $1`, userID)
+	if isAdmin {
+		var ids []int
+		err := db.Select(&ids, `SELECT id FROM children ORDER BY id`)
+		return ids, err
+	}
+
+	var ids []int
+	err := db.Select(&ids, `
+		SELECT uc.child_id
+		FROM user_children uc
+		JOIN role_permissions rp ON rp.role_id = uc.role_id
+		WHERE uc.user_id = $1 AND rp.feature = $2 AND rp.access_level IN ('read', 'write')
+		ORDER BY uc.child_id`, userID, feature)
 	return ids, err
 }
 

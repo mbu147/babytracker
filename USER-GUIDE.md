@@ -230,6 +230,7 @@ Timers make logging faster and more accurate.
 - **Cross-child tagging.** Each gallery only lists photos tagged to the child it belongs to (plus untagged shared photos). To add a second child's tag to a photo, open it in the gallery of a child it is already tagged to and tick the other child's name there — you can't add the first tag to a photo from a sibling's gallery.
 - **Click to enlarge.** Tap any photo in the gallery to open it full-screen. Use the left/right arrows (or keyboard arrow keys) to browse, Escape or tap outside to close.
 - Untagged photos are treated as shared and will appear in every child's gallery.
+- **Deleting.** Deleting a photo that is tagged with several children removes it for all of them only if you may edit photos for each; otherwise it just leaves the galleries you can edit. Deleting an entry or a child also deletes the photos stored for it.
 - The gallery displays thumbnails for fast loading; full-resolution originals are used only when a photo is opened or shown in picture frame mode.
 
 ---
@@ -367,7 +368,7 @@ A fresh install ships with a single **Local** destination pointing at the server
 
 ### Integrations (admin only)
 
-- **API tokens:** Create tokens so external systems (Home Assistant, scripts, etc.) can read or write your data. Choose Read only or Read & Write scope.
+- **API tokens:** Create tokens so external systems (Home Assistant, scripts, etc.) can read or write your data. Choose Read only or Read & Write scope; Full access also lets the token administer the instance (users, backup downloads and restore, settings), so keep it for tools you trust as much as your own account.
 - **Webhooks:** Send HTTP notifications to another system whenever data changes. Useful for triggering automations outside BabyTracker.
 
 ### Server (admin only)

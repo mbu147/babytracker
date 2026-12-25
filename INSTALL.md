@@ -92,15 +92,16 @@ Settings → Integrations → API Tokens.
 
 Run BabyTracker on a Proxmox hypervisor as a lightweight LXC container or a full VM.
 
-### LXC Container (one command)
+### LXC Container
 
-SSH into your Proxmox host and run:
+SSH into your Proxmox host, download the install script and run it:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/mbentancour/babytracker/main/deploy/proxmox/lxc/install.sh)
+wget https://raw.githubusercontent.com/mbentancour/babytracker/main/deploy/proxmox/lxc/install.sh
+bash install.sh
 ```
 
-This downloads the pre-built LXC template from GitHub Releases, creates a container, and starts it. First boot initializes PostgreSQL, generates a TLS certificate, and starts BabyTracker.
+The script runs as root on the Proxmox host, so read it before running it. It downloads the pre-built LXC template from GitHub Releases, checks it against the release's checksum, creates a container, and starts it. First boot initializes PostgreSQL, generates a TLS certificate, and starts BabyTracker.
 
 Optional environment variables to customize the container:
 
@@ -117,7 +118,7 @@ Optional environment variables to customize the container:
 Example with custom settings:
 
 ```bash
-BT_VMID=200 BT_MEMORY=2048 bash <(curl -fsSL https://raw.githubusercontent.com/mbentancour/babytracker/main/deploy/proxmox/lxc/install.sh)
+BT_VMID=200 BT_MEMORY=2048 bash install.sh
 ```
 
 ### VM (Packer)
@@ -155,27 +156,49 @@ A `docker-compose.yml` is included in the repository.
 ```bash
 git clone https://github.com/mbentancour/babytracker.git
 cd babytracker
+
+# The database needs a password, in the .env file next to the compose file
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > deploy/docker/.env
+
 docker compose -f deploy/docker/docker-compose.yml up -d
 ```
 
 This starts two containers: the BabyTracker app and PostgreSQL 18.
 
 - Default port: **443** (HTTPS)
-- Database data persisted in the `pgdata` volume.
+- The database is kept in the `pgdata` volume, and the app's data directory (photos, local backups, certificates, the generated JWT secret) in the `appdata` volume.
 
-To set a JWT secret (recommended for production):
+Compose looks for `.env` in the directory of the compose file, so here it is `deploy/docker/.env`; a `.env` in the repository root is not read. Keep the file: the database takes its password when it is first created, and every later `docker compose` command reads it.
+
+`JWT_SECRET` can stay unset: the app creates one and keeps it in `appdata`. To set your own, put it in the `.env` file next to the compose file, so that every start uses the same one.
+
+### Moving an existing installation onto the `appdata` volume
+
+Started from a compose file without the `appdata` volume, the app keeps its data directory inside the container, where it is lost when the container is recreated. Copy it into the volume before the app first starts on it:
 
 ```bash
-JWT_SECRET=your-secret-here docker compose -f deploy/docker/docker-compose.yml up -d
+# Stop the app and copy its data directory out of the old container
+docker compose -f deploy/docker/docker-compose.yml stop app
+docker compose -f deploy/docker/docker-compose.yml cp app:/var/lib/babytracker - > babytracker-data.tar
+
+# Get the new version, and unpack the copy into its volume
+git pull
+docker compose -f deploy/docker/docker-compose.yml build --pull
+docker compose -f deploy/docker/docker-compose.yml run --rm --no-deps -T --entrypoint tar app -xf - -C /var/lib < babytracker-data.tar
+
+# Start it
+docker compose -f deploy/docker/docker-compose.yml up -d
 ```
+
+`babytracker-data.tar` holds the JWT secret and the certificate's key: delete it once the photos show up in the app.
 
 ### Environment variables
 
-Pass these via `environment` in your compose file or on the command line:
+The compose file takes these from `deploy/docker/.env`:
 
-`DATABASE_URL`, `DATA_DIR`, `JWT_SECRET`, `UNIT_SYSTEM`, `DEMO_MODE`
+`POSTGRES_PASSWORD` (required), `POSTGRES_USER`, `POSTGRES_DB`, `DATABASE_URL`, `JWT_SECRET`, `UNIT_SYSTEM`, `DEMO_MODE`
 
-See the [Configuration Reference](#7-configuration-reference) for the full list.
+Any other setting goes under `environment` in the compose file. See the [Configuration Reference](#7-configuration-reference) for the full list.
 
 ---
 
@@ -221,9 +244,10 @@ All configuration is done through environment variables.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `443` | HTTPS listen port |
-| `DATA_DIR` | `/var/lib/babytracker` | Directory for photos, backups, and JWT secret |
+| `DATA_DIR` | `/var/lib/babytracker` | Directory for photos, backups, the JWT secret and the first-run marker (`.initialized`). Registration and the first-boot restore are only open until that marker exists; delete it to run first-time setup again on an empty database. |
 | `DATABASE_URL` | `postgres://babytracker:babytracker@localhost:5432/babytracker?sslmode=disable` | PostgreSQL connection string |
-| `JWT_SECRET` | (auto-generated) | Session signing key. If not set, auto-created and persisted in `DATA_DIR/.jwt_secret` |
+| `DATABASE_KEEP_SUPERUSER` | `false` | When `DATABASE_URL` signs in as a PostgreSQL superuser (the role the official image creates from `POSTGRES_USER` is one), BabyTracker creates the unprivileged role `<database>_app` at startup, makes it the owner of the `public` schema and its contents, and does all its work as that role. Set to `true` to keep working as the superuser. |
+| `JWT_SECRET` | (auto-generated) | Signs sessions, and is the key stored credentials are encrypted with. If not set, one is created and kept in `DATA_DIR/.jwt_secret`. When you set it, use at least 32 random characters (`openssl rand -hex 32`); a shorter one is warned about at startup. |
 | `UNIT_SYSTEM` | `metric` | `metric` or `imperial` |
 | `DEMO_MODE` | `false` | Skip authentication (for demos) |
 | `TLS_CERT` | (empty) | Path to TLS certificate file |
@@ -237,6 +261,8 @@ All configuration is done through environment variables.
 | `MEDIA_PATH` | (empty) | External photo directory (used with HA media) |
 | `BABYTRACKER_PROXY_URL` | (empty) | Proxy mode: forward all requests to this URL |
 | `BACKUP_LOCAL_ROOTS` | (empty) | Colon-separated list of extra filesystem roots a Local backup destination may resolve into. `{DATA_DIR}/backups` is always allowed. Example: `/mnt/usb:/mnt/nas`. |
+| `TRUSTED_PROXIES` | (private addresses) | The reverse proxies in front of BabyTracker: comma-separated IP addresses or CIDR ranges, or `none`. `X-Forwarded-Proto` and `X-Forwarded-Host` only count on connections from them. Unset, that is every loopback, private or link-local address. With the proxies listed, sign-in limits also tell the clients behind them apart, by the address the proxy reports in `X-Forwarded-For`; list only the proxies, not the networks their clients are on. |
+| `WEBHOOK_ALLOW` | (empty) | Comma-separated IP addresses or CIDR ranges that webhooks may be delivered to besides public and private-network addresses. Loopback and link-local addresses get no deliveries unless listed, e.g. `127.0.0.1` for a receiver on the same host. |
 | `BABYTRACKER_HSTS_PRELOAD` | `false` | When `true` and the request arrived over TLS, append `preload` to the HSTS header. Only enable if you've registered the domain at [hstspreload.org](https://hstspreload.org) — it's a long-lived commitment. |
 | `OIDC_ISSUER_URL` | (empty) | OpenID Connect issuer. Together with `OIDC_CLIENT_ID`, enables "Sign in with …". See [Single sign-on (OIDC)](#11-single-sign-on-oidc). |
 | `OIDC_CLIENT_ID` | (empty) | OAuth2 client ID registered at the provider |
@@ -259,12 +285,15 @@ All configuration is done through environment variables.
 
 **Home Assistant add-on:** Update through the HA UI (**Settings > Add-ons > BabyTracker > Update**).
 
-**Docker Compose:**
+**Docker Compose:** (an installation without the `appdata` volume: [move its data onto it](#moving-an-existing-installation-onto-the-appdata-volume) instead)
 
 ```bash
-docker compose -f deploy/docker/docker-compose.yml pull
+git pull
+docker compose -f deploy/docker/docker-compose.yml build --pull
 docker compose -f deploy/docker/docker-compose.yml up -d
 ```
+
+`build --pull` also fetches the current base images, and with them the Go toolchain and system packages the app is built on.
 
 **Manual:** Pull the latest code, rebuild the frontend and Go binary, then restart the process.
 
@@ -283,7 +312,10 @@ Backups are configured per-destination from **Settings > Data > Backup destinati
 - A fresh install ships with a default **Local** destination at `{DATA_DIR}/backups/` running daily at 03:00, keeping the last 7.
 - Add additional destinations for redundancy: another local path (USB, NFS mount), or a WebDAV server (Nextcloud, ownCloud, Synology, Infomaniak kDrive, etc.).
 - Backups include a full database dump and all photos, packaged as a `.tar.gz` (or `.tar.gz.enc` when encrypted).
-- The dump uses `pg_dump --clean --if-exists --no-owner --no-privileges`, so restores reliably overwrite the existing schema. Restores wipe and recreate the `public` schema before applying the dump (run inside `psql --single-transaction` with `ON_ERROR_STOP=1`), guaranteeing a clean target state.
+- The dump uses `pg_dump --clean --if-exists --no-owner --no-privileges`. A restore checks the whole archive first, then drops, recreates and refills the `public` schema in one transaction (`psql --single-transaction` with `ON_ERROR_STOP=1`), so a restore that fails leaves the database as it was. Photos are written once the database is in place.
+- The dump is replayed in psql's restricted mode, which keeps a backup file from running commands on the server. This needs `psql` 17.6, 16.10, 15.14, 14.19, 13.22 or later; an older client refuses the restore.
+- A restore replaces every account and signs out all sessions. Only restore backups you trust.
+- Destination passwords and access keys, saved backup passphrases, DNS provider credentials and webhook secrets are stored encrypted with a key derived from `JWT_SECRET`, which is not part of a backup. Restored onto an installation with a different `JWT_SECRET` they cannot be read and have to be entered again: until then backups to such a destination fail or are skipped, and such a webhook gets no deliveries (remove and re-add the Home Assistant integration to register a new one). Bringing `DATA_DIR/.jwt_secret` along with the backup avoids this.
 - Restore options: from any configured destination, by uploading a file in the UI, or — on a brand-new install — from the first-boot screen (no admin account needed beforehand; sign in with the credentials from the backup).
 - WebDAV note for Nextcloud: use `https://your-nextcloud/remote.php/dav/files/USERNAME/` and a Nextcloud **app password**, not your login password (Settings → Personal → Security → Devices & sessions). 2FA-enabled accounts will not authenticate with the login password at all.
 - `pg_dump` and `psql` major versions should match the running PostgreSQL server. Mismatches (e.g. PG 17 client tools against a PG 16 server) can emit `SET` statements the server doesn't know — the restorer transparently filters known-incompatible ones, but matching versions avoids the issue entirely.
@@ -426,3 +458,9 @@ OIDC_ADMIN_GROUP=babytracker_admins@idm.example.com
 ```
 
 Kanidm's issuer is per client (`/oauth2/openid/<client_id>`), it signs ID tokens with ES256 and requires PKCE, all of which BabyTracker handles. Groups arrive as SPNs (`name@domain`) and UUIDs; use either form in the group settings. For a confidential client use `kanidm system oauth2 create` and set `OIDC_CLIENT_SECRET` from `kanidm system oauth2 show-basic-secret babytracker`.
+
+---
+
+## 12. Logs
+
+BabyTracker logs to standard output, one JSON object per line. Lines with `"msg":"audit"` record who signed in and what changed about who can do what: accounts created and deleted, passwords changed and reset, API tokens created and deleted, roles, and access to children. Each has the `action`, the account, token or role concerned, who did it (`by_user_id`, plus `by_api_token_id` when it was done with an API token) and the address it came from (`ip`). Refused sign-ins are logged as warnings.

@@ -31,6 +31,23 @@ function jsonFetch(body, { status = 200 } = {}) {
   }));
 }
 
+// Stands in for a server that does slow work before it answers: it responds
+// after `delayMs`, unless the caller has given up by then.
+function slowFetch(delayMs, body) {
+  return vi.fn((_url, options = {}) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => resolve({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) }),
+        delayMs,
+      );
+      options.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(abortError());
+      });
+    }),
+  );
+}
+
 describe("api request timeouts", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -96,10 +113,131 @@ describe("api request timeouts", () => {
     expect(settled).toBe(true);
   });
 
+  // An update is answered only once the server has downloaded the new version,
+  // 20 MB and more. On a slow link that runs past the 15s request budget, and
+  // giving up there told the user the update had failed while the server went
+  // on to finish it and restart.
+  it("waits for a slow update instead of calling it failed", async () => {
+    vi.stubGlobal("fetch", slowFetch(22000, { message: "Update applied." }));
+
+    const update = api.applyUpdate("v9.9.9");
+    await vi.advanceTimersByTimeAsync(22000);
+
+    await expect(update).resolves.toEqual({ message: "Update applied." });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not hold an update to the short request timeout", async () => {
+    vi.stubGlobal("fetch", hangingFetch());
+
+    let settled = false;
+    const update = api.applyUpdate("v9.9.9").catch(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(settled).toBe(false);
+
+    // Like an upload it still has a ceiling, for a socket that died.
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    await update;
+    expect(settled).toBe(true);
+  });
+
+  it("still holds the check for a newer version to the request timeout", async () => {
+    vi.stubGlobal("fetch", hangingFetch());
+
+    const assertion = expect(api.checkUpdate()).rejects.toThrow(/timed out after 15000ms/i);
+
+    await vi.advanceTimersByTimeAsync(15000);
+    await assertion;
+  });
+
+  it("keeps an update's time limit out of what it hands to fetch", async () => {
+    const fetchMock = jsonFetch({ message: "Update applied." });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.applyUpdate("v9.9.9");
+
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/system\/update\/apply$/);
+    expect(options.method).toBe("POST");
+    expect(JSON.parse(options.body)).toEqual({ tag: "v9.9.9" });
+    expect(options).not.toHaveProperty("timeoutMs");
+  });
+
   it("surfaces a non-abort failure unchanged", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("Failed to fetch"); }));
 
     await expect(api.getChildren()).rejects.toThrow("Failed to fetch");
+  });
+
+  // Creating a backup and the Baby Buddy import are answered only once the
+  // server has finished the whole job: the database and every photo packed and
+  // uploaded, or everything fetched from Baby Buddy and saved. Giving up after
+  // the 15s request budget called the job failed and offered its button again
+  // while the server carried on, so a second press started a second backup, or
+  // imported every child a second time.
+  describe.each([
+    {
+      name: "creating a backup",
+      call: () => api.createBackup([1], { 1: "pass" }),
+      path: /\/backups\/$/,
+      sent: { destination_ids: [1], passphrases: { 1: "pass" } },
+      answer: { results: [{ destination_id: 1, destination: "Local", filename: "backup.tar.gz" }] },
+    },
+    {
+      name: "the Baby Buddy import",
+      call: () => api.importFromBabyBuddy("http://192.168.1.100:8000", "key"),
+      path: /\/import\/babybuddy$/,
+      sent: { url: "http://192.168.1.100:8000", token: "key" },
+      answer: { status: "completed", stats: { children: 1, feedings: 2920 } },
+    },
+  ])("$name", ({ call, path, sent, answer }) => {
+    it("waits for a slow answer instead of calling it failed", async () => {
+      vi.stubGlobal("fetch", slowFetch(22000, answer));
+
+      const assertion = expect(call()).resolves.toEqual(answer);
+      await vi.advanceTimersByTimeAsync(22000);
+
+      await assertion;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("is not held to the short request timeout", async () => {
+      vi.stubGlobal("fetch", hangingFetch());
+
+      let settled = false;
+      const pending = call().catch(() => { settled = true; });
+
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(settled).toBe(false);
+
+      // Like an upload it still has a ceiling, for a socket that died.
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      await pending;
+      expect(settled).toBe(true);
+    });
+
+    it("sends what it sent before, without the time limit", async () => {
+      const fetchMock = jsonFetch(answer);
+      vi.stubGlobal("fetch", fetchMock);
+
+      await call();
+
+      const [url, options] = fetchMock.mock.calls[0];
+      expect(url).toMatch(path);
+      expect(options.method).toBe("POST");
+      expect(JSON.parse(options.body)).toEqual(sent);
+      expect(options).not.toHaveProperty("timeoutMs");
+    });
+  });
+
+  it("still holds listing the backups to the request timeout", async () => {
+    vi.stubGlobal("fetch", hangingFetch());
+
+    const assertion = expect(api.getBackups()).rejects.toThrow(/timed out after 15000ms/i);
+
+    await vi.advanceTimersByTimeAsync(15000);
+    await assertion;
   });
 });
 
@@ -280,6 +418,36 @@ describe("session persistence and refresh", () => {
     await expect(mod.api.previewNaraImport(new File(["x"], "a.csv"), "metric")).rejects.toMatchObject({ status: 401 });
     expect(authRequired).toBe(true);
     expect(mod.getAccessToken()).toBeNull();
+  });
+
+  // A password change ends every session of the account, the one it was made
+  // from included; the answer carries the session to go on with.
+  it("goes on with the session a password change answers with", async () => {
+    mod.enableTokenPersistence();
+    vi.stubGlobal("fetch", statusFetch(200, session(1)));
+    await mod.api.login("parent", "pw");
+
+    const fetchMock = statusFetch(200, session(2));
+    vi.stubGlobal("fetch", fetchMock);
+    await mod.api.changePassword("pw", "new-pw");
+
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain("/users/me/password");
+    expect(options.headers.Authorization).toBe("Bearer access-1");
+    expect(mod.getAccessToken()).toBe("access-2");
+    expect(localStorage.getItem("babytracker_refresh_token")).toBe("refresh-2");
+  });
+
+  it("keeps its session when an admin resets someone else's password", async () => {
+    mod.enableTokenPersistence();
+    vi.stubGlobal("fetch", statusFetch(200, session(1)));
+    await mod.api.login("admin", "pw");
+
+    vi.stubGlobal("fetch", statusFetch(200, { status: "password reset" }));
+    await mod.api.resetUserPassword(7, "new-pw");
+
+    expect(mod.getAccessToken()).toBe("access-1");
+    expect(localStorage.getItem("babytracker_refresh_token")).toBe("refresh-1");
   });
 
   it("hands the refresh token to logout so the server can revoke it", async () => {

@@ -24,7 +24,9 @@ import (
 	"github.com/mbentancour/babytracker/internal/config"
 	"github.com/mbentancour/babytracker/internal/crypto"
 	"github.com/mbentancour/babytracker/internal/database"
+	"github.com/mbentancour/babytracker/internal/firstrun"
 	"github.com/mbentancour/babytracker/internal/handlers"
+	"github.com/mbentancour/babytracker/internal/models"
 	"github.com/mbentancour/babytracker/internal/router"
 	"github.com/mbentancour/babytracker/internal/webhooks"
 )
@@ -88,6 +90,12 @@ func main() {
 			os.Exit(1)
 		}
 
+		// A superuser in DATABASE_URL is only used to set up an unprivileged
+		// role; migrations, queries, backups and restores run as that role.
+		if !cfg.KeepDatabaseSuperuser {
+			cfg.DatabaseURL = database.RuntimeURL(context.Background(), cfg.DatabaseURL, cfg.JWTSecret)
+		}
+
 		var err error
 		db, err = database.Connect(cfg.DatabaseURL)
 		if err != nil {
@@ -106,6 +114,14 @@ func main() {
 			slog.Error("failed to run migrations", "error", err)
 			os.Exit(1)
 		}
+		firstrun.Sync(db, cfg.DataDir)
+
+		// Secrets that were stored before they were encrypted on the way in.
+		if n, err := models.EncryptStoredSecrets(db); err != nil {
+			slog.Error("failed to encrypt stored secrets", "error", err)
+		} else if n > 0 {
+			slog.Info("encrypted stored secrets", "rows", n)
+		}
 
 		// Ensure data directories exist
 		for _, dir := range []string{cfg.PhotosDir(), cfg.BackupsDir()} {
@@ -122,7 +138,7 @@ func main() {
 		// Webhook dispatcher — handlers fire activity events and a
 		// background worker delivers them to subscribers (e.g. the HA
 		// integration) so push-based updates are possible without polling.
-		webhooks.Init(db)
+		webhooks.Init(db, cfg.WebhookReach())
 
 		// Resolve TLS config: env vars take precedence, then DB tls_config, then DB tls_domain.
 		// Credentials from DB flow straight into acmeCfg below — we don't stamp them

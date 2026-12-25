@@ -3,10 +3,12 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/mbentancour/babytracker/internal/backup/storage"
 	"github.com/mbentancour/babytracker/internal/config"
 	"github.com/mbentancour/babytracker/internal/database"
+	"github.com/mbentancour/babytracker/internal/firstrun"
 	"github.com/mbentancour/babytracker/internal/middleware"
 	"github.com/mbentancour/babytracker/internal/models"
 	"github.com/mbentancour/babytracker/internal/pagination"
@@ -53,63 +56,123 @@ func (h *BackupHandler) requireAdmin(w http.ResponseWriter, r *http.Request) boo
 	return false
 }
 
-// SetupRestore accepts a backup file BEFORE any user account exists, restoring
-// the schema so the caller can sign in with credentials from the backup.
-// Gated by user-count == 0 (same condition as unauthenticated registration),
-// so it's not a privilege escalation vector against a running instance.
+const (
+	// restoreUploadLimit caps an uploaded backup archive.
+	restoreUploadLimit = 2 << 30
+	// restoreFormMemory is how much of a restore upload is kept in memory;
+	// the rest of the file is spooled to disk while the form is parsed.
+	restoreFormMemory = 8 << 20
+)
+
+// parseRestoreUpload reads the form of a restore request. The size limit is
+// applied before any of the body is read. A request that is not multipart has
+// no file, but its form values are still available afterwards.
+func parseRestoreUpload(w http.ResponseWriter, r *http.Request) error {
+	r.Body = http.MaxBytesReader(w, r.Body, restoreUploadLimit)
+	if err := r.ParseMultipartForm(restoreFormMemory); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		return err
+	}
+	return nil
+}
+
+// writeRestoreError reports a failed restore. The details stay in the log.
+func writeRestoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, backup.ErrRestoreInProgress):
+		pagination.WriteError(w, http.StatusConflict, "another restore is already running")
+	case errors.Is(err, backup.ErrPassphraseRequired):
+		pagination.WriteError(w, http.StatusBadRequest, "this backup is encrypted; passphrase required")
+	case errors.Is(err, backup.ErrWrongPassphrase):
+		pagination.WriteError(w, http.StatusBadRequest, "wrong passphrase or corrupted backup")
+	case errors.Is(err, backup.ErrInvalidArchive):
+		pagination.WriteError(w, http.StatusBadRequest, "not a valid backup archive")
+	case errors.Is(err, backup.ErrInsufficientSpace):
+		pagination.WriteError(w, http.StatusInsufficientStorage, "not enough free disk space to restore this backup")
+	case errors.Is(err, backup.ErrRestrictedModeUnsupported):
+		pagination.WriteError(w, http.StatusInternalServerError, "restore needs a newer PostgreSQL client (psql) on the server")
+	default:
+		pagination.WriteError(w, http.StatusInternalServerError, "restore failed")
+	}
+}
+
+// restoreUpload restores the archive uploaded in the "backup" form field and
+// brings the schema up to date. It writes the error response itself and
+// reports whether the restore succeeded.
+func (h *BackupHandler) restoreUpload(w http.ResponseWriter, r *http.Request, wipePhotos bool) bool {
+	file, header, err := r.FormFile("backup")
+	if err != nil {
+		pagination.WriteError(w, http.StatusBadRequest, "backup file required")
+		return false
+	}
+	defer file.Close()
+
+	if strings.HasSuffix(header.Filename, ".enc") {
+		passphrase := r.FormValue("passphrase")
+		if passphrase == "" {
+			pagination.WriteError(w, http.StatusBadRequest, "this backup is encrypted; passphrase required")
+			return false
+		}
+		err = backup.RestoreEncryptedFromReader(file, passphrase, h.cfg.DatabaseURL, h.cfg.DataDir, wipePhotos)
+	} else {
+		err = backup.RestoreFromReader(file, h.cfg.DatabaseURL, h.cfg.DataDir, wipePhotos)
+	}
+	if err != nil {
+		slog.Error("restore failed", "error", err)
+		writeRestoreError(w, err)
+		return false
+	}
+	return h.finishRestore(w)
+}
+
+// finishRestore runs after a backup has been restored.
+func (h *BackupHandler) finishRestore(w http.ResponseWriter) bool {
+	// A restored database always holds at least one account.
+	firstrun.MarkDone(h.cfg.DataDir)
+	if err := h.reapplyMigrations(); err != nil {
+		slog.Error("post-restore migration failed", "error", err)
+		pagination.WriteError(w, http.StatusInternalServerError, "restored, but failed to re-apply migrations; restart the server")
+		return false
+	}
+	// The access tokens issued before the restore name accounts by id, and
+	// those ids now belong to the accounts of the backup.
+	if err := models.EndAllSessions(h.db); err != nil {
+		slog.Error("post-restore sign-out failed", "error", err)
+		pagination.WriteError(w, http.StatusInternalServerError, "restored, but failed to end the existing sessions; restart the server")
+		return false
+	}
+	// A backup from before secrets were encrypted holds them as typed.
+	if _, err := models.EncryptStoredSecrets(h.db); err != nil {
+		slog.Error("post-restore encryption of stored secrets failed; it is retried at the next start", "error", err)
+	}
+	return true
+}
+
+// SetupRestore accepts a backup file during first-run setup, restoring the
+// database so the caller can sign in with credentials from the backup. It is
+// available under the same condition as unauthenticated registration: only
+// until this instance has had its first account.
 func (h *BackupHandler) SetupRestore(w http.ResponseWriter, r *http.Request) {
-	count, err := models.CountUsers(h.db)
+	pending, err := firstrun.Pending(h.db, h.cfg.DataDir)
 	if err != nil {
 		pagination.WriteError(w, http.StatusInternalServerError, "database error")
 		return
 	}
-	if count > 0 {
+	if !pending {
 		pagination.WriteError(w, http.StatusForbidden, "setup restore is only available before the first account is created")
 		return
 	}
 
-	// Mirror the multipart-upload path of the admin Restore handler, but this
-	// endpoint ONLY accepts uploaded files — remote destinations aren't
-	// configured at setup time.
-	r.Body = http.MaxBytesReader(w, r.Body, 2<<30) // 2 GB cap
-	if err := r.ParseMultipartForm(500 << 20); err != nil {
+	// Uploaded files only: no destination is configured at setup time.
+	if err := parseRestoreUpload(w, r); err != nil {
 		pagination.WriteError(w, http.StatusBadRequest, "invalid upload")
 		return
 	}
-	file, header, err := r.FormFile("backup")
-	if err != nil {
-		pagination.WriteError(w, http.StatusBadRequest, "backup file required")
+	// Existing photos are never removed here. Without an account nobody can
+	// be asked to confirm that, and the photos directory may be shared.
+	if !h.restoreUpload(w, r, false) {
 		return
 	}
-	defer file.Close()
-
-	passphrase := r.FormValue("passphrase")
-	wipePhotos := r.FormValue("wipe_photos") == "true"
-
-	encrypted := strings.HasSuffix(header.Filename, ".enc")
-	if encrypted && passphrase == "" {
-		pagination.WriteError(w, http.StatusBadRequest, "this backup is encrypted; passphrase required")
-		return
-	}
-
-	if encrypted {
-		if err := backup.RestoreEncryptedFromReader(file, passphrase, h.cfg.DatabaseURL, h.cfg.DataDir, wipePhotos); err != nil {
-			slog.Error("encrypted restore failed", "error", err)
-			pagination.WriteError(w, http.StatusInternalServerError, "restore failed")
-			return
-		}
-	} else {
-		if err := backup.RestoreFromReader(file, h.cfg.DatabaseURL, h.cfg.DataDir, wipePhotos); err != nil {
-			slog.Error("restore failed", "error", err)
-			pagination.WriteError(w, http.StatusInternalServerError, "restore failed")
-			return
-		}
-	}
-	if err := h.reapplyMigrations(); err != nil {
-		slog.Error("post-restore migration failed", "error", err)
-		pagination.WriteError(w, http.StatusInternalServerError, "restored, but failed to re-apply migrations; restart the server")
-		return
-	}
+	slog.Info("backup restored during first-run setup", "remote_addr", r.RemoteAddr)
 	pagination.WriteJSON(w, http.StatusOK, map[string]string{"status": "restored"})
 }
 
@@ -373,25 +436,25 @@ func (h *BackupHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Restore handles BOTH: an uploaded file (existing behavior), OR a restore from
-// a remote destination when destination_id + name are passed as form values.
+// Restore handles BOTH: an uploaded file, OR a restore from a remote
+// destination when destination_id + name are passed as form values.
 // Encrypted backups accept a `passphrase` field.
 func (h *BackupHandler) Restore(w http.ResponseWriter, r *http.Request) {
 	if !h.requireAdmin(w, r) {
 		return
 	}
-	// Parse multipart so we can read both file and other fields.
-	if err := r.ParseMultipartForm(500 << 20); err != nil && err != http.ErrNotMultipart {
-		// Some clients send JSON — fall back to that below.
+	if err := parseRestoreUpload(w, r); err != nil {
+		pagination.WriteError(w, http.StatusBadRequest, "invalid upload")
+		return
 	}
 
 	destIDStr := r.FormValue("destination_id")
 	name := r.FormValue("name")
-	passphrase := r.FormValue("passphrase")
 	// wipe_photos: when true, restore deletes any photo files in DataDir/photos
 	// not present in the backup. Defaults to false to protect shared media
 	// directories (e.g. Home Assistant's MEDIA_PATH).
 	wipePhotos := r.FormValue("wipe_photos") == "true"
+	userID := middleware.GetUserID(r.Context())
 
 	// Remote restore path.
 	if destIDStr != "" && name != "" {
@@ -407,53 +470,24 @@ func (h *BackupHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		if err := backup.Restore(ctx, dest, name, passphrase, h.cfg.DatabaseURL, h.cfg.DataDir, h.cfg.BackupsDir(), h.cfg.BackupLocalRoots, wipePhotos); err != nil {
+		if err := backup.Restore(ctx, dest, name, r.FormValue("passphrase"), h.cfg.DatabaseURL, h.cfg.DataDir, h.cfg.BackupsDir(), h.cfg.BackupLocalRoots, wipePhotos); err != nil {
 			slog.Error("remote restore failed", "destination_id", destID, "name", name, "error", err)
-			pagination.WriteError(w, http.StatusInternalServerError, "restore failed")
+			writeRestoreError(w, err)
 			return
 		}
-		if err := h.reapplyMigrations(); err != nil {
-			slog.Error("post-restore migration failed", "destination_id", destID, "name", name, "error", err)
-			pagination.WriteError(w, http.StatusInternalServerError, "restored, but failed to re-apply migrations; restart the server")
+		if !h.finishRestore(w) {
 			return
 		}
+		slog.Info("backup restored", "user_id", userID, "destination_id", destID, "name", name, "wipe_photos", wipePhotos)
 		pagination.WriteJSON(w, http.StatusOK, map[string]string{"status": "restored"})
 		return
 	}
 
 	// Uploaded file path.
-	r.Body = http.MaxBytesReader(w, r.Body, 2<<30) // 2 GB max
-	file, header, err := r.FormFile("backup")
-	if err != nil {
-		pagination.WriteError(w, http.StatusBadRequest, "backup file required")
+	if !h.restoreUpload(w, r, wipePhotos) {
 		return
 	}
-	defer file.Close()
-
-	encrypted := strings.HasSuffix(header.Filename, ".enc")
-	if encrypted && passphrase == "" {
-		pagination.WriteError(w, http.StatusBadRequest, "this backup is encrypted; passphrase required")
-		return
-	}
-
-	if encrypted {
-		if err := backup.RestoreEncryptedFromReader(file, passphrase, h.cfg.DatabaseURL, h.cfg.DataDir, wipePhotos); err != nil {
-			slog.Error("encrypted restore failed", "error", err)
-			pagination.WriteError(w, http.StatusInternalServerError, "restore failed")
-			return
-		}
-	} else {
-		if err := backup.RestoreFromReader(file, h.cfg.DatabaseURL, h.cfg.DataDir, wipePhotos); err != nil {
-			slog.Error("restore failed", "error", err)
-			pagination.WriteError(w, http.StatusInternalServerError, "restore failed")
-			return
-		}
-	}
-	if err := h.reapplyMigrations(); err != nil {
-		slog.Error("post-restore migration failed", "error", err)
-		pagination.WriteError(w, http.StatusInternalServerError, "restored, but failed to re-apply migrations; restart the server")
-		return
-	}
+	slog.Info("backup restored", "user_id", userID, "source", "upload", "wipe_photos", wipePhotos)
 	pagination.WriteJSON(w, http.StatusOK, map[string]string{"status": "restored"})
 }
 
@@ -792,11 +826,19 @@ func (h *BackupHandler) InspectCert(w http.ResponseWriter, r *http.Request) {
 		pagination.WriteError(w, http.StatusBadRequest, "url is required")
 		return
 	}
+	u, err := url.Parse(req.URL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		pagination.WriteError(w, http.StatusBadRequest, "url must be an https:// address")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	info, err := storage.FetchServerCert(ctx, req.URL)
 	if err != nil {
-		pagination.WriteError(w, http.StatusBadGateway, err.Error())
+		// How the connection failed tells an open port from a closed one on
+		// whatever host was named, so that goes to the log and not the reply.
+		slog.Warn("certificate inspection failed", "host", u.Host, "error", err)
+		pagination.WriteError(w, http.StatusBadGateway, "could not get a certificate from that address")
 		return
 	}
 	pagination.WriteJSON(w, http.StatusOK, info)

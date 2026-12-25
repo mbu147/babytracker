@@ -5,8 +5,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/mbentancour/babytracker/internal/models"
 )
 
 // rbacRequest runs a request through RBAC with the given auth context.
@@ -150,6 +153,47 @@ func TestGetChildIDPreservesBody(t *testing.T) {
 	}
 }
 
+// countingBody reports how much of a request body was read.
+type countingBody struct {
+	io.Reader
+	read int
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.read += n
+	return n, err
+}
+
+func (b *countingBody) Close() error { return nil }
+
+// The peek is taken before any handler has set a limit of its own (the upload
+// routes have none in front of them), so it has to stop by itself: it holds
+// on to no more than the JSON routes accept, takes a longer body to name no
+// child, and hands the whole of it on.
+func TestGetChildIDReadsOnlySoFarIntoTheBody(t *testing.T) {
+	const size = 5 << 20
+	payload := `{"child":3,"note":"` + strings.Repeat("a", size) + `"}`
+	body := &countingBody{Reader: strings.NewReader(payload)}
+	req := httptest.NewRequest(http.MethodPost, "/api/photos/", body)
+	req.Header.Set("Content-Type", "application/json")
+
+	if got := getChildIDFromRequest(req); got != 0 {
+		t.Errorf("child = %d from a body longer than the peek, want 0", got)
+	}
+	if body.read > maxChildPeek+1 {
+		t.Errorf("read %d bytes of the body, want at most %d", body.read, maxChildPeek+1)
+	}
+
+	rest, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rest) != payload {
+		t.Errorf("the handler gets %d bytes of a %d byte body", len(rest), len(payload))
+	}
+}
+
 func TestGetChildIDIgnoresNonJSON(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/feedings/", strings.NewReader(`child=3`))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -168,5 +212,15 @@ func TestGetChildIDInvalidValues(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	if got := getChildIDFromRequest(req); got != 0 {
 		t.Fatalf("want 0 for negative child in body, got %d", got)
+	}
+}
+
+// A path is gated by a feature a role can be given: one that is not in
+// models.Features could not be granted to anybody.
+func TestPathsAreGatedByFeaturesARoleCanHave(t *testing.T) {
+	for path, feature := range pathFeatureMap {
+		if !slices.Contains(models.Features, feature) {
+			t.Errorf("%s is gated by %q, which is not in models.Features", path, feature)
+		}
 	}
 }

@@ -22,7 +22,7 @@ func NewNotesHandler(db *sqlx.DB) *NotesHandler {
 }
 
 func (h *NotesHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "notes")
 	if !ok {
 		return
 	}
@@ -93,8 +93,7 @@ func (h *NotesHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 	allowed := map[string]string{
 		"time": "time",
-		"note":  "note",
-		"photo": "photo",
+		"note": "note",
 	}
 	updates := filterAllowed(body, allowed)
 	if len(updates) == 0 {

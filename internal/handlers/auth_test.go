@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,14 +23,14 @@ import (
 
 func authHandler(t *testing.T, db *sqlx.DB, inIngress bool) *AuthHandler {
 	t.Helper()
-	h := NewAuthHandler(db, &config.Config{JWTSecret: "test-secret-for-auth-tests"})
+	h := NewAuthHandler(db, &config.Config{JWTSecret: "test-secret-for-auth-tests", DataDir: t.TempDir()})
 	h.inIngress = inIngress
 	return h
 }
 
 func mkUserWithPassword(t *testing.T, db *sqlx.DB, username, password string) int {
 	t.Helper()
-	hash, err := crypto.HashPassword(password)
+	hash, err := crypto.HashPassword(context.Background(), password)
 	if err != nil {
 		t.Fatalf("hash password: %v", err)
 	}

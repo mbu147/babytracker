@@ -22,7 +22,7 @@ func NewTemperatureHandler(db *sqlx.DB) *TemperatureHandler {
 }
 
 func (h *TemperatureHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "temperature")
 	if !ok {
 		return
 	}
@@ -96,7 +96,6 @@ func (h *TemperatureHandler) Update(w http.ResponseWriter, r *http.Request) {
 		"time":        "time",
 		"temperature": "temperature",
 		"notes":       "notes",
-		"photo":       "photo",
 	}
 	updates := filterAllowed(body, allowed)
 	if len(updates) == 0 {

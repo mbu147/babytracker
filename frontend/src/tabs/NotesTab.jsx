@@ -1,10 +1,11 @@
-import { getDisplayLocale } from "../utils/formatters";
+import { getDisplayLocale, formatDayTime } from "../utils/formatters";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import SectionCard from "../components/SectionCard";
 import AddButton from "../components/AddButton";
 import TimelineItem from "../components/TimelineItem";
 import TagChips from "../components/TagChips";
+import DeleteEntryButton from "../components/DeleteEntryButton";
 import { Icons } from "../components/Icons";
 import { colors } from "../utils/colors";
 import { toNoteTimeline } from "../utils/formatters";
@@ -164,11 +165,7 @@ export default function NotesTab({ notes, milestones = [], medications = [], tag
                     )}
                   </div>
                   {canWrite("milestone") && (
-                    <button
-                      className="delete-entry-btn"
-                      onClick={() => onDeleteEntry?.("milestone", m.id)}
-                      title={t("general.delete")}
-                    >x</button>
+                    <DeleteEntryButton onDelete={() => onDeleteEntry?.("milestone", m.id)} />
                   )}
                 </div>
               ))}
@@ -227,10 +224,7 @@ export default function NotesTab({ notes, milestones = [], medications = [], tag
                       )}
                     </div>
                     <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
-                      {new Date(m.time).toLocaleString(getDisplayLocale(), {
-                        month: "short", day: "numeric",
-                        hour: "2-digit", minute: "2-digit",
-                      })}
+                      {formatDayTime(m.time)}
                       {m.notes ? ` — ${m.notes}` : ""}
                     </div>
                     {tagMaps.medication?.[m.id]?.length > 0 && (
@@ -240,11 +234,7 @@ export default function NotesTab({ notes, milestones = [], medications = [], tag
                     )}
                   </div>
                   {canWrite("medication") && (
-                    <button
-                      className="delete-entry-btn"
-                      onClick={() => onDeleteEntry?.("medication", m.id)}
-                      title={t("general.delete")}
-                    >x</button>
+                    <DeleteEntryButton onDelete={() => onDeleteEntry?.("medication", m.id)} />
                   )}
                 </div>
               ))}
@@ -295,11 +285,7 @@ export default function NotesTab({ notes, milestones = [], medications = [], tag
                     />
                   </div>
                   {canWrite("note") && (
-                    <button
-                      className="delete-entry-btn"
-                      onClick={() => onDeleteEntry?.("note", n.entry?.id)}
-                      title={t("general.delete")}
-                    >x</button>
+                    <DeleteEntryButton onDelete={() => onDeleteEntry?.("note", n.entry?.id)} />
                   )}
                 </div>
               ))}

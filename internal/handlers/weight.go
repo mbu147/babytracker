@@ -21,7 +21,7 @@ func NewWeightHandler(db *sqlx.DB) *WeightHandler {
 }
 
 func (h *WeightHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "weight")
 	if !ok {
 		return
 	}
@@ -89,7 +89,6 @@ func (h *WeightHandler) Update(w http.ResponseWriter, r *http.Request) {
 		"date":   "date",
 		"weight": "weight",
 		"notes":  "notes",
-		"photo":  "photo",
 	}
 	updates := filterAllowed(body, allowed)
 	if len(updates) == 0 {

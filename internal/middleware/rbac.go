@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -35,7 +36,6 @@ var pathFeatureMap = map[string]string{
 	"/api/photos/":             "photo",
 	"/api/timers/":             "feeding",
 	"/api/gallery/":            "photo",
-	"/api/export/csv":          "note", // Export needs at least read access
 }
 
 // Paths that bypass RBAC entirely (auth still required)
@@ -63,6 +63,16 @@ var adminWritePaths = map[string]bool{
 // query, so like PATCH/DELETE the handler's ensureWritable resolves the row's
 // real child_id and checks ownership; the middleware just lets them through.
 var timerActionPath = regexp.MustCompile(`^/api/timers/\d+/(pause|resume)/$`)
+
+// POSTs that write to galleries and name their children where the middleware
+// does not look: an upload names its child in a form field, and the tagging
+// request names a set of them. PhotosHandler.Upload and GalleryHandler.TagPhoto
+// check every child they write to; the middleware only asks that the caller
+// may write to some child's gallery.
+var galleryWritePaths = map[string]bool{
+	"/api/photos/":     true,
+	"/api/gallery/tag": true,
+}
 
 // RBAC middleware checks per-child, per-feature permissions for non-admin users.
 func RBAC(db *sqlx.DB) func(http.Handler) http.Handler {
@@ -115,6 +125,12 @@ func RBAC(db *sqlx.DB) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
+			// The export answers to the feature of each kind of entry it is
+			// asked for, which the handler works out (ExportCSV).
+			if path == "/api/export/csv" {
+				next.ServeHTTP(w, r)
+				return
+			}
 			// Photo upload/delete on entities: child_id is not in the URL path
 			// so we can't pre-compute the RBAC decision here. The handlers
 			// (media.go UploadEntryPhoto / DeleteEntryPhoto / UploadMilestonePhoto
@@ -146,6 +162,19 @@ func RBAC(db *sqlx.DB) func(http.Handler) http.Handler {
 			// Determine child ID from query param or request body
 			childID := getChildIDFromRequest(r)
 			if childID == 0 && r.Method == http.MethodPost && timerActionPath.MatchString(path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if childID == 0 && r.Method == http.MethodPost && galleryWritePaths[path] {
+				perms, err := models.LoadPermissions(db, userID)
+				if err != nil {
+					pagination.WriteError(w, http.StatusInternalServerError, "access check failed")
+					return
+				}
+				if len(perms.ChildrenWith("photo", true)) == 0 {
+					pagination.WriteError(w, http.StatusForbidden, "you don't have write access to any child's photos")
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -199,27 +228,31 @@ func RBAC(db *sqlx.DB) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireFreshAdmin re-checks the current user's admin status against the
-// database on every request. The JWT claim carries is_admin for the access
-// token's lifetime (15 min) so a demoted admin would otherwise retain privileges
-// until expiry — we can't afford that on destructive endpoints (restore,
-// destination CRUD, user management, shutdown). Composes on top of Auth.
-func RequireFreshAdmin(db *sqlx.DB) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			uid := GetUserID(r.Context())
-			if uid == 0 {
-				pagination.WriteError(w, http.StatusUnauthorized, "not authenticated")
-				return
-			}
-			user, err := models.GetUserByID(db, uid)
-			if err != nil || user == nil || !user.IsAdmin {
-				pagination.WriteError(w, http.StatusForbidden, "admin access required")
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
+// RequireAdmin guards the endpoints that administer the instance: the caller
+// is an admin (RequireAdminUser), and an API token additionally has the admin
+// permission (RequireAdminToken). Composes on top of Auth.
+func RequireAdmin(next http.Handler) http.Handler {
+	return RequireAdminToken(RequireAdminUser(next))
+}
+
+// RequireAdminUser lets a request through when its user is an admin. Auth
+// reads the user from the database on every request, so this is the account
+// as it is now and not as it was when it signed in.
+//
+// On its own it lets an admin's API tokens of any permission through, which
+// is for the few admin endpoints an integration is meant to use.
+func RequireAdminUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if GetUserID(r.Context()) == 0 {
+			pagination.WriteError(w, http.StatusUnauthorized, "not authenticated")
+			return
+		}
+		if isAdmin, ok := r.Context().Value(IsAdminKey).(bool); !ok || !isAdmin {
+			pagination.WriteError(w, http.StatusForbidden, "admin access required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // getChildIDFromRequest extracts the child ID from query params or JSON body.
@@ -231,14 +264,20 @@ func getChildIDFromRequest(r *http.Request) int {
 		}
 	}
 
-	// For POST/PATCH with JSON body, peek at the "child" field
+	// For POST/PATCH with JSON body, peek at the "child" field. Only so far
+	// into it: a body that goes on past that names no child here, and the
+	// handler gets it back whole to judge by its own limit.
 	if (r.Method == http.MethodPost || r.Method == http.MethodPatch) &&
 		strings.Contains(r.Header.Get("Content-Type"), "application/json") {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
+		rest := r.Body
+		body, err := io.ReadAll(io.LimitReader(rest, maxChildPeek+1))
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), rest), rest}
+		if err != nil || len(body) > maxChildPeek {
 			return 0
 		}
-		r.Body = io.NopCloser(strings.NewReader(string(body)))
 
 		var parsed struct {
 			Child int `json:"child"`
@@ -250,3 +289,7 @@ func getChildIDFromRequest(r *http.Request) int {
 
 	return 0
 }
+
+// maxChildPeek is how much of a JSON body getChildIDFromRequest reads: the
+// size the JSON routes accept at all.
+const maxChildPeek = 1 << 20

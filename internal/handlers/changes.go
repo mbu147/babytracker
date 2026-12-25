@@ -22,7 +22,7 @@ func NewChangesHandler(db *sqlx.DB) *ChangesHandler {
 }
 
 func (h *ChangesHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "changes")
 	if !ok {
 		return
 	}
@@ -102,7 +102,6 @@ func (h *ChangesHandler) Update(w http.ResponseWriter, r *http.Request) {
 		"color":  "color",
 		"amount": "amount",
 		"notes":  "notes",
-		"photo":  "photo",
 	}
 	updates := filterAllowed(body, allowed)
 	if len(updates) == 0 {

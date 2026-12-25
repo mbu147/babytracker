@@ -3,7 +3,7 @@ services:
     image: postgres:18-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-babytracker}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set — copy .env.example to .env and edit}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in a .env file next to this compose file — see INSTALL.md}
       POSTGRES_DB: ${POSTGRES_DB:-babytracker}
     volumes:
       - pgdata:/var/lib/postgresql
@@ -33,6 +33,11 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       UNIT_SYSTEM: ${UNIT_SYSTEM:-metric}
       DEMO_MODE: ${DEMO_MODE:-false}
+    volumes:
+      # The app's data directory: photos, local backups, certificates, the
+      # generated JWT secret and the first-run marker. Outside a volume it is
+      # part of the container and goes when the container is recreated.
+      - appdata:/var/lib/babytracker
     depends_on:
       db:
         condition: service_healthy
@@ -40,3 +45,4 @@ services:
 
 volumes:
   pgdata:
+  appdata:

@@ -21,7 +21,7 @@ func NewHeadCircumferenceHandler(db *sqlx.DB) *HeadCircumferenceHandler {
 }
 
 func (h *HeadCircumferenceHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "head_circumference")
 	if !ok {
 		return
 	}
@@ -89,7 +89,6 @@ func (h *HeadCircumferenceHandler) Update(w http.ResponseWriter, r *http.Request
 		"date":               "date",
 		"head_circumference": "head_circumference",
 		"notes":              "notes",
-		"photo":              "photo",
 	}
 	updates := filterAllowed(body, allowed)
 	if len(updates) == 0 {
@@ -103,20 +102,4 @@ func (h *HeadCircumferenceHandler) Update(w http.ResponseWriter, r *http.Request
 		return
 	}
 	pagination.WriteJSON(w, http.StatusOK, result)
-}
-
-func (h *HeadCircumferenceHandler) Delete(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(chi.URLParam(r, "id"))
-	if err != nil {
-		pagination.WriteError(w, http.StatusBadRequest, "invalid id")
-		return
-	}
-	if !ensureWritable(w, r, h.db, "head_circumference", id) {
-		return
-	}
-	if err := models.DeleteHeadCircumference(h.db, id); err != nil {
-		pagination.WriteError(w, http.StatusInternalServerError, "failed to delete head circumference")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }

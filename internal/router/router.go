@@ -14,12 +14,14 @@ import (
 	"github.com/mbentancour/babytracker/internal/config"
 	"github.com/mbentancour/babytracker/internal/handlers"
 	"github.com/mbentancour/babytracker/internal/middleware"
+	"github.com/mbentancour/babytracker/internal/pagination"
 )
 
 func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 	r := chi.NewRouter()
 
 	// Global middleware
+	r.Use(trustedProxies(cfg))
 	r.Use(middleware.Ingress) // Strip HA ingress path prefix before routing
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.Logging)
@@ -57,12 +59,12 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 	medicationsH := handlers.NewMedicationsHandler(db)
 	milestonesH := handlers.NewMilestonesHandler(db)
 	apiTokensH := handlers.NewAPITokensHandler(db)
-	webhooksH := handlers.NewWebhooksHandler(db)
+	webhooksH := handlers.NewWebhooksHandler(db, cfg.WebhookReach())
 	bmiH := handlers.NewBMIHandler(db)
 	exportH := handlers.NewExportHandler(db)
 	galleryH := handlers.NewGalleryHandler(db, cfg)
 	photosH := handlers.NewPhotosHandler(db, cfg, displayH)
-	usersH := handlers.NewUsersHandler(db)
+	usersH := handlers.NewUsersHandler(db, authH)
 	backupH := handlers.NewBackupHandler(cfg, db)
 	bbImportH := handlers.NewBBImportHandler(db)
 	naraImportH := handlers.NewNaraImportHandler(db, cfg)
@@ -91,8 +93,13 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 	// so this key cannot tell one family member from another. They're sized to
 	// let a household through. The limits that actually protect an account live
 	// in the handlers, keyed by username and by session — see auth.go.
+	//
+	// What these routes read before anyone has signed in is a few short JSON
+	// fields, and that is all the room a body gets.
+	smallBody := middleware.MaxBodySize(64 << 10)
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.RateLimit(60, time.Minute))
+		r.Use(smallBody)
 		r.Post("/api/auth/register", authH.Register)
 		r.Post("/api/auth/login", authH.Login)
 
@@ -102,9 +109,10 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.RateLimit(180, time.Minute))
+		r.Use(smallBody)
 		r.Post("/api/auth/refresh", authH.Refresh)
 	})
-	r.Post("/api/auth/logout", authH.Logout)
+	r.With(smallBody).Post("/api/auth/logout", authH.Logout)
 	r.Get("/api/auth/status", authH.Status)
 
 	// Setup-mode restore: pre-auth, only works when no user exists yet.
@@ -120,9 +128,10 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 
 	// Setup endpoints (public during setup mode, blocked otherwise)
 	setupH := handlers.NewSetupHandler(cfg, db)
-	r.Get("/api/setup/status", setupH.Status)
 	r.Group(func(r chi.Router) {
 		r.Use(setupH.RequireSetupMode)
+		r.Use(smallBody)
+		r.Get("/api/setup/status", setupH.Status)
 		r.Get("/api/setup/wifi/scan", setupH.WifiScan)
 		r.Post("/api/setup/wifi/connect", setupH.WifiConnect)
 		r.Post("/api/setup/ethernet", setupH.EthernetSetup)
@@ -139,11 +148,12 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 	// the access token for a browser that has no cookie)
 	r.Get("/api/events", liveH.Events)
 
-	// Protected API routes (with 1MB body limit for JSON endpoints)
+	// Protected API routes (with 1MB body limit for JSON endpoints, set
+	// first: the access check reads the body too)
 	r.Group(func(r chi.Router) {
+		r.Use(middleware.MaxBodySize(1 << 20))
 		r.Use(middleware.Auth(cfg.JWTSecret, db))
 		r.Use(middleware.RBAC(db))
-		r.Use(middleware.MaxBodySize(1 << 20))
 
 		// Children
 		r.Get("/api/children/", childrenH.List)
@@ -226,7 +236,7 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 		r.Get("/api/head-circumference/", headCircH.List)
 		r.Post("/api/head-circumference/", headCircH.Create)
 		r.Patch("/api/head-circumference/{id}/", headCircH.Update)
-		r.Delete("/api/head-circumference/{id}/", headCircH.Delete)
+		r.Delete("/api/head-circumference/{id}/", deleteH.DeleteHeadCircumference())
 
 		// Tags
 		r.Get("/api/tags/", tagsH.List)
@@ -243,26 +253,33 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 		r.Get("/api/medications/", medicationsH.List)
 		r.Post("/api/medications/", medicationsH.Create)
 		r.Patch("/api/medications/{id}/", medicationsH.Update)
-		r.Delete("/api/medications/{id}/", medicationsH.Delete)
+		r.Delete("/api/medications/{id}/", deleteH.DeleteMedication())
 
 		// Milestones
 		r.Get("/api/milestones/", milestonesH.List)
 		r.Post("/api/milestones/", milestonesH.Create)
 		r.Patch("/api/milestones/{id}/", milestonesH.Update)
-		r.Delete("/api/milestones/{id}/", milestonesH.Delete)
+		r.Delete("/api/milestones/{id}/", deleteH.DeleteMilestone())
 
 		// BMI
 		r.Get("/api/bmi/", bmiH.List)
 		r.Post("/api/bmi/", bmiH.Create)
 		r.Patch("/api/bmi/{id}/", bmiH.Update)
-		r.Delete("/api/bmi/{id}/", bmiH.Delete)
+		r.Delete("/api/bmi/{id}/", deleteH.DeleteBMI())
 
-		// API tokens (for external integrations)
-		r.Get("/api/tokens/", apiTokensH.List)
-		r.Post("/api/tokens/", apiTokensH.Create)
-		r.Delete("/api/tokens/{id}/", apiTokensH.Delete)
+		// API tokens (for external integrations) are managed from a
+		// signed-in session, or with a token that was given the admin
+		// permission: a token for logging entries is not one for handing out
+		// further access.
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.RequireAdminToken)
+			r.Get("/api/tokens/", apiTokensH.List)
+			r.Post("/api/tokens/", apiTokensH.Create)
+			r.Delete("/api/tokens/{id}/", apiTokensH.Delete)
+		})
 
-		// Webhooks
+		// Webhooks. An integration registers its own with its API token;
+		// the handlers keep such a token to the webhooks it registered.
 		r.Get("/api/webhooks/", webhooksH.List)
 		r.Post("/api/webhooks/", webhooksH.Create)
 		r.Patch("/api/webhooks/{id}/", webhooksH.Update)
@@ -284,21 +301,26 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 		r.Get("/api/display", displayH.GetState)
 		r.Put("/api/display", displayH.SetState)
 
-		// Admin-only routes get a defence-in-depth fresh-admin check so a
-		// demoted admin can't exercise their access token's remaining TTL
-		// against destructive endpoints. Handlers still call requireAdmin for
-		// belt-and-braces.
+		// The state of the backups, and starting one, are for admins and
+		// for their API tokens of any permission: integrations report the
+		// first and offer the second.
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.RequireFreshAdmin(db))
-
-			// Backups
+			r.Use(middleware.RequireAdminUser)
 			r.Get("/api/backups/", backupH.List)
 			r.Post("/api/backups/", backupH.Create)
+			r.Get("/api/backups/destinations", backupH.ListDestinations)
+		})
+
+		// Admin-only routes. Handlers still call requireAdmin for
+		// belt-and-braces.
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.RequireAdmin)
+
+			// Backups
 			r.Get("/api/backups/download", backupH.Download)
 			r.Delete("/api/backups/", backupH.Delete)
 
 			// Backup destinations
-			r.Get("/api/backups/destinations", backupH.ListDestinations)
 			r.Post("/api/backups/destinations", backupH.CreateDestination)
 			r.Patch("/api/backups/destinations/{id}", backupH.UpdateDestination)
 			r.Delete("/api/backups/destinations/{id}", backupH.DeleteDestination)
@@ -341,9 +363,9 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 
 		r.Delete("/api/{entityType}/{id}/photo", mediaH.DeleteEntryPhoto)
 
-		// System controls (admin only — fresh DB check + handler check)
+		// System controls (admin only — checked here and in the handlers)
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.RequireFreshAdmin(db))
+			r.Use(middleware.RequireAdmin)
 			r.Post("/api/system/restart", systemH.Restart)
 			r.Post("/api/system/shutdown", systemH.Shutdown)
 			r.Get("/api/system/storage", systemH.Storage)
@@ -363,9 +385,9 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 		r.Post("/api/{entityType}/{id}/photo", mediaH.UploadEntryPhoto)
 
 		// Restore is the single most destructive endpoint — drop+recreate
-		// schema. Re-check admin status from the DB.
+		// schema.
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.RequireFreshAdmin(db))
+			r.Use(middleware.RequireAdmin)
 			r.Post("/api/backups/restore", backupH.Restore)
 
 			// Nara Baby import: an export upload, so it lives here rather
@@ -379,11 +401,54 @@ func New(db *sqlx.DB, cfg *config.Config) *chi.Mux {
 		})
 	})
 
-	// SPA serving - serve frontend static files
-	spaHandler := newSPAHandler()
-	r.Handle("/*", spaHandler)
+	// Whatever no route above claims: the web app and its files, and inside
+	// the API a JSON answer.
+	serveRest(r, newSPAHandler())
 
 	return r
+}
+
+// isAPIPath reports whether a path belongs to the API and not to the web app.
+func isAPIPath(path string) bool {
+	return path == "/api" || strings.HasPrefix(path, "/api/")
+}
+
+// serveRest sets what the router answers where no route does. Outside the API
+// that is the web app: one of its files, or its page for a route of its own.
+// Inside the API it is JSON like every other answer there: 404 for a path the
+// API does not have, 405 for one it has for other methods. The app's page and
+// a 200 would tell a client that its request worked.
+func serveRest(r *chi.Mux, app http.Handler) {
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		if isAPIPath(req.URL.Path) {
+			pagination.WriteError(w, http.StatusNotFound, "not found")
+			return
+		}
+		app.ServeHTTP(w, req)
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, req *http.Request) {
+		// The router matches on the escaped path when a request has one.
+		path := req.URL.RawPath
+		if path == "" {
+			path = req.URL.Path
+		}
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			if r.Match(chi.NewRouteContext(), method, path) {
+				w.Header().Add("Allow", method)
+			}
+		}
+		pagination.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+	})
+}
+
+// trustedProxies is the first middleware of every router: it decides whose
+// forwarding headers the rest gets to see.
+func trustedProxies(cfg *config.Config) func(http.Handler) http.Handler {
+	proxies, err := middleware.ParseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		slog.Error("TRUSTED_PROXIES: leaving out what could not be read", "error", err)
+	}
+	return proxies.Middleware
 }
 
 // spaHandler serves the embedded React SPA.

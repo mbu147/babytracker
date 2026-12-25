@@ -115,9 +115,10 @@ export function refreshAccessToken() {
 const DEFAULT_TIMEOUT_MS = 15000;
 
 // Uploads, downloads and restores move real payloads over real links, and a
-// bulk photo upload or a backup restore legitimately runs for minutes. They
-// still get a ceiling — a dead socket should eventually fail rather than hang
-// for the life of the tab — just a far more generous one.
+// bulk photo upload or a backup restore legitimately runs for minutes. So does
+// an update, where the payload is the new version and the link is the
+// server's. They still get a ceiling — a dead socket should eventually fail
+// rather than hang for the life of the tab — just a far more generous one.
 const TRANSFER_TIMEOUT_MS = 10 * 60 * 1000;
 
 // withTimeout runs `work` with an abort signal that fires after `timeoutMs`.
@@ -223,7 +224,9 @@ export async function bootstrapSession(attempts = 2) {
   return "transient";
 }
 
-async function request(endpoint, options = {}) {
+// `timeoutMs` is this function's own option and is not handed to fetch: a call
+// whose server does slow work before it answers passes a longer budget.
+async function request(endpoint, { timeoutMs = DEFAULT_TIMEOUT_MS, ...options } = {}) {
   const url = `${API_BASE}/${endpoint}`;
   const headers = { "Content-Type": "application/json" };
 
@@ -241,7 +244,7 @@ async function request(endpoint, options = {}) {
   // refresh and retry below, and the body read at the end. Giving each leg its
   // own window would let them stack into a 45s hang, which is exactly the
   // failure mode this is here to prevent.
-  return withTimeout(DEFAULT_TIMEOUT_MS, url, async (signal) => {
+  return withTimeout(timeoutMs, url, async (signal) => {
     if (!config.signal) config.signal = signal;
 
     let response = await fetch(url, config);
@@ -563,9 +566,18 @@ export const api = {
   tagPhoto: (filename, childIds) =>
     request("gallery/tag", { method: "POST", body: JSON.stringify({ filename, child_ids: childIds }) }),
 
-  // Baby Buddy import (admin)
+  // Baby Buddy import (admin). The server answers only once it has fetched
+  // everything from Baby Buddy, a hundred entries a request, and saved it
+  // (Import in internal/handlers/bbimport.go), so this waits as long as a
+  // transfer may. With the request budget the screen gave up after 15 seconds
+  // and offered "Start Import" again while the server carried on, and a second
+  // press imported every child a second time.
   importFromBabyBuddy: (url, token) =>
-    request("import/babybuddy", { method: "POST", body: JSON.stringify({ url, token }) }),
+    request("import/babybuddy", {
+      method: "POST",
+      body: JSON.stringify({ url, token }),
+      timeoutMs: TRANSFER_TIMEOUT_MS,
+    }),
 
   // Nara Baby CSV import (admin). preview parses the export without saving
   // anything; import creates the child and imports into it.
@@ -579,10 +591,16 @@ export const api = {
 
   // Backups (admin)
   getBackups: () => request("backups/"),
+  // The server answers only once the archive, the database and every photo, is
+  // built and uploaded to each destination chosen (Create in
+  // internal/handlers/backup.go), so this waits as long as a transfer may.
+  // With the request budget the page said "Backup failed" after 15 seconds
+  // while the server went on to finish the backup.
   createBackup: (destinationIds, passphrases) =>
     request("backups/", {
       method: "POST",
       body: JSON.stringify({ destination_ids: destinationIds || [], passphrases: passphrases || {} }),
+      timeoutMs: TRANSFER_TIMEOUT_MS,
     }),
   downloadBackup: async (name, destinationId) => {
     const params = new URLSearchParams({ name });
@@ -669,10 +687,16 @@ export const api = {
   // Version + self-update (admin)
   getVersion: () => request("system/version"),
   checkUpdate: () => request("system/update/check"),
+  // The server answers only once it has downloaded and checked the new version
+  // (UpdateApply in internal/handlers/system.go), so this waits as long as a
+  // transfer may. With the request budget the page gave up after 15 seconds on
+  // a slow link and said the update had failed, while the server went on to
+  // finish it and restart.
   applyUpdate: (tag) =>
     request("system/update/apply", {
       method: "POST",
       body: JSON.stringify(tag ? { tag } : {}),
+      timeoutMs: TRANSFER_TIMEOUT_MS,
     }),
 
   // User management (admin)
@@ -685,16 +709,21 @@ export const api = {
   revokeAccess: (userId, childId) =>
     request(`users/${userId}/access/${childId}`, { method: "DELETE" }),
   getCurrentUserAccess: () => request("users/me"),
+  // A password change ends every session of the account. The answer carries
+  // the one this device goes on with.
   changePassword: (currentPassword, newPassword) =>
-    request("users/me/password", { method: "PUT", body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) }),
+    request("users/me/password", { method: "PUT", body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) })
+      .then(storeSession),
   // Which UI the signed-in user gets by default ("" = the default UI).
   setMyUi: (ui) => request("users/me/ui", { method: "PUT", body: JSON.stringify({ ui }) }),
   // The same for another user (admin).
   setUserUi: (userId, ui) => request(`users/${userId}/ui`, { method: "PUT", body: JSON.stringify({ ui }) }),
   // The UI for every account that has not chosen one (admin). "" = built-in.
   setDefaultUi: (ui) => request("settings/ui", { method: "PUT", body: JSON.stringify({ ui }) }),
+  // Likewise when the password an admin resets is their own.
   resetUserPassword: (userId, newPassword) =>
-    request(`users/${userId}/password`, { method: "PUT", body: JSON.stringify({ new_password: newPassword }) }),
+    request(`users/${userId}/password`, { method: "PUT", body: JSON.stringify({ new_password: newPassword }) })
+      .then(storeSession),
   // Starts linking the signed-in account to the OIDC provider. Returns
   // { url } for the browser to navigate to; the server has set the flow cookie.
   linkOIDC: () => request("auth/oidc/link", { method: "POST" }),

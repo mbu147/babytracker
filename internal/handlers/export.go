@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/mbentancour/babytracker/internal/middleware"
@@ -34,6 +36,30 @@ func NewExportHandler(db *sqlx.DB) *ExportHandler {
 	return &ExportHandler{db: db}
 }
 
+// exportSection is one kind of entry an export can hold.
+type exportSection struct {
+	kind  string // the ?type= value that selects it
+	title string // its heading in an export of everything
+	table string // decides the feature that gates it
+	write func(*ExportHandler, *csv.Writer, int) error
+}
+
+// exportSections lists the kinds in the order an export of everything has them.
+var exportSections = []exportSection{
+	{"feedings", "FEEDINGS", "feedings", (*ExportHandler).exportFeedings},
+	{"sleep", "SLEEP", "sleep", (*ExportHandler).exportSleep},
+	{"changes", "DIAPER CHANGES", "changes", (*ExportHandler).exportChanges},
+	{"tummy_times", "TUMMY TIME", "tummy_times", (*ExportHandler).exportTummyTimes},
+	{"temperature", "TEMPERATURE", "temperature", (*ExportHandler).exportTemperature},
+	{"weight", "WEIGHT", "weight", (*ExportHandler).exportWeight},
+	{"height", "HEIGHT", "height", (*ExportHandler).exportHeight},
+	{"head_circumference", "HEAD CIRCUMFERENCE", "head_circumference", (*ExportHandler).exportHeadCircumference},
+	{"pumping", "PUMPING", "pumping", (*ExportHandler).exportPumping},
+	{"milk_waste", "UNEATEN MILK", "milk_waste", (*ExportHandler).exportMilkWaste},
+	{"medications", "MEDICATIONS", "medications", (*ExportHandler).exportMedications},
+	{"milestones", "MILESTONES", "milestones", (*ExportHandler).exportMilestones},
+}
+
 func (h *ExportHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	childIDStr := r.URL.Query().Get("child")
 	if childIDStr == "" {
@@ -51,10 +77,34 @@ func (h *ExportHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		entityType = "all"
 	}
 
-	// Verify the user has access to this child
+	var sections []exportSection
+	for _, section := range exportSections {
+		if entityType == "all" || entityType == section.kind {
+			sections = append(sections, section)
+		}
+	}
+	if len(sections) == 0 {
+		pagination.WriteError(w, http.StatusBadRequest, "unknown export type")
+		return
+	}
+
+	// An export holds what the list endpoints return, so it answers to the
+	// same permissions: each kind of entry needs read access to its feature
+	// for this child. An export of everything leaves out the kinds the caller
+	// may not read.
 	userID := middleware.GetUserID(r.Context())
-	accessLevel := models.CheckAccess(h.db, userID, childID, "note") // export needs at least read
-	if accessLevel == "none" {
+	perms, err := models.LoadPermissions(h.db, userID)
+	if err != nil {
+		pagination.WriteError(w, http.StatusInternalServerError, "access check failed")
+		return
+	}
+	readable := sections[:0]
+	for _, section := range sections {
+		if feature, ok := models.TableFeature(section.table); ok && perms.Level(childID, feature) != "none" {
+			readable = append(readable, section)
+		}
+	}
+	if len(readable) == 0 {
 		pagination.WriteError(w, http.StatusForbidden, "access denied")
 		return
 	}
@@ -65,7 +115,7 @@ func (h *ExportHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filename := fmt.Sprintf("babytracker_%s_%s.csv", child.FirstName, time.Now().Format("2006-01-02"))
+	filename := fmt.Sprintf("babytracker_%s_%s.csv", fileNamePart(child.FirstName), time.Now().Format("2006-01-02"))
 
 	// Build the whole file in memory before touching the response: once a
 	// header or a flushed row has gone out, a later query error can no longer
@@ -74,36 +124,16 @@ func (h *ExportHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	writer := csv.NewWriter(&buf)
 
 	var exportErr error
-	switch entityType {
-	case "feedings":
-		exportErr = h.exportFeedings(writer, childID)
-	case "sleep":
-		exportErr = h.exportSleep(writer, childID)
-	case "changes":
-		exportErr = h.exportChanges(writer, childID)
-	case "tummy_times":
-		exportErr = h.exportTummyTimes(writer, childID)
-	case "temperature":
-		exportErr = h.exportTemperature(writer, childID)
-	case "weight":
-		exportErr = h.exportWeight(writer, childID)
-	case "height":
-		exportErr = h.exportHeight(writer, childID)
-	case "head_circumference":
-		exportErr = h.exportHeadCircumference(writer, childID)
-	case "pumping":
-		exportErr = h.exportPumping(writer, childID)
-	case "milk_waste":
-		exportErr = h.exportMilkWaste(writer, childID)
-	case "medications":
-		exportErr = h.exportMedications(writer, childID)
-	case "milestones":
-		exportErr = h.exportMilestones(writer, childID)
-	case "all":
-		exportErr = h.exportAll(writer, childID)
-	default:
-		pagination.WriteError(w, http.StatusBadRequest, "unknown export type")
-		return
+	for i, section := range readable {
+		if entityType == "all" {
+			if i > 0 {
+				writer.Write([]string{""})
+			}
+			writer.Write([]string{"--- " + section.title + " ---"})
+		}
+		if exportErr = section.write(h, writer, childID); exportErr != nil {
+			break
+		}
 	}
 	if exportErr == nil {
 		writer.Flush()
@@ -118,6 +148,23 @@ func (h *ExportHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.Write(buf.Bytes())
+}
+
+// fileNamePart turns a name somebody typed into part of a download's file
+// name: letters, digits, "-" and "_" stay, anything else becomes "_": a
+// quote would otherwise end the header's file name early, and a slash or a
+// control character has no place in one.
+func fileNamePart(name string) string {
+	part := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, name)
+	if strings.Trim(part, "_") == "" {
+		return "child"
+	}
+	return part
 }
 
 func (h *ExportHandler) exportFeedings(w *csv.Writer, childID int) error {
@@ -309,69 +356,6 @@ func (h *ExportHandler) exportMilestones(w *csv.Writer, childID int) error {
 	}
 	for _, r := range rows {
 		w.Write([]string{r.Date, csvSafe(r.Title), r.Category, csvSafe(r.Description)})
-	}
-	return nil
-}
-
-func (h *ExportHandler) exportAll(w *csv.Writer, childID int) error {
-	w.Write([]string{"--- FEEDINGS ---"})
-	if err := h.exportFeedings(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- SLEEP ---"})
-	if err := h.exportSleep(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- DIAPER CHANGES ---"})
-	if err := h.exportChanges(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- TUMMY TIME ---"})
-	if err := h.exportTummyTimes(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- TEMPERATURE ---"})
-	if err := h.exportTemperature(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- WEIGHT ---"})
-	if err := h.exportWeight(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- HEIGHT ---"})
-	if err := h.exportHeight(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- HEAD CIRCUMFERENCE ---"})
-	if err := h.exportHeadCircumference(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- PUMPING ---"})
-	if err := h.exportPumping(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- UNEATEN MILK ---"})
-	if err := h.exportMilkWaste(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- MEDICATIONS ---"})
-	if err := h.exportMedications(w, childID); err != nil {
-		return err
-	}
-	w.Write([]string{""})
-	w.Write([]string{"--- MILESTONES ---"})
-	if err := h.exportMilestones(w, childID); err != nil {
-		return err
 	}
 	return nil
 }

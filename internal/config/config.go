@@ -6,12 +6,15 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"unicode"
+
+	"github.com/mbentancour/babytracker/internal/outbound"
 )
 
 type Config struct {
@@ -33,6 +36,18 @@ type Config struct {
 	ACMEEmail       string // Email for ACME account registration
 	ACMEManageA     bool   // Create/update A record via DNS provider
 	ACMEIP          string // IP for the A record (empty = auto-detect)
+
+	// KeepDatabaseSuperuser turns off the switch to an unprivileged role
+	// when DatabaseURL signs in as a superuser (DATABASE_KEEP_SUPERUSER).
+	KeepDatabaseSuperuser bool
+
+	// TrustedProxies is TRUSTED_PROXIES as given: the reverse proxies whose
+	// forwarding headers count — see middleware.ParseTrustedProxies.
+	TrustedProxies string
+
+	// WebhookAllow is WEBHOOK_ALLOW: addresses webhooks may be delivered to
+	// besides public and private-network ones — see WebhookReach.
+	WebhookAllow []netip.Prefix
 
 	// OIDC configures sign-in through an OpenID Connect provider. Off unless
 	// both OIDC_ISSUER_URL and OIDC_CLIENT_ID are set — see OIDCConfig.
@@ -138,6 +153,13 @@ func splitList(raw string) []string {
 	})
 }
 
+// WebhookReach is where webhooks may be delivered: public addresses and the
+// private networks, where a Home Assistant usually is, but not this machine
+// or link-local addresses unless WEBHOOK_ALLOW lists them.
+func (c *Config) WebhookReach() outbound.Policy {
+	return outbound.Policy{Private: true, Also: c.WebhookAllow}
+}
+
 func (c *Config) IsProxyMode() bool {
 	return c.ProxyURL != ""
 }
@@ -152,6 +174,10 @@ func (c *Config) SetSetupMode(v bool) {
 	c.setupMode.Store(v)
 }
 
+// minJWTSecret is the shortest JWT_SECRET that goes without a warning, the
+// length of the ones loadOrCreateSecret accepts from its file.
+const minJWTSecret = 32
+
 func New() *Config {
 	dataDir := envOrDefault("DATA_DIR", "/var/lib/babytracker")
 
@@ -163,6 +189,9 @@ func New() *Config {
 	jwtSecret := os.Getenv("JWT_SECRET")
 	if !demoMode && (jwtSecret == "" || jwtSecret == "change-me-in-production") {
 		jwtSecret = loadOrCreateSecret(dataDir)
+	} else if !demoMode && len(jwtSecret) < minJWTSecret {
+		slog.Warn("JWT_SECRET is short: it signs every session and is the key stored credentials are encrypted with",
+			"length", len(jwtSecret), "hint", "use at least 32 random characters, e.g. `openssl rand -hex 32`, or leave it unset to have one generated")
 	}
 
 	databaseURL := escapeUserinfoAt(envOrDefault("DATABASE_URL", "postgres://babytracker:babytracker@localhost:5432/babytracker?sslmode=prefer"))
@@ -190,6 +219,13 @@ func New() *Config {
 		BackupLocalRoots: parseBackupLocalRoots(dataDir, os.Getenv("BACKUP_LOCAL_ROOTS")),
 		OIDC:             oidcFromEnv(),
 	}
+	c.KeepDatabaseSuperuser = os.Getenv("DATABASE_KEEP_SUPERUSER") == "true"
+	c.TrustedProxies = os.Getenv("TRUSTED_PROXIES")
+	allow, err := outbound.ParseAllow(os.Getenv("WEBHOOK_ALLOW"))
+	if err != nil {
+		slog.Error("WEBHOOK_ALLOW: leaving out what could not be read", "error", err)
+	}
+	c.WebhookAllow = allow
 	c.setupMode.Store(fileExists(filepath.Join(dataDir, ".needs-setup")))
 	return c
 }

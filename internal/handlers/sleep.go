@@ -21,7 +21,7 @@ func NewSleepHandler(db *sqlx.DB) *SleepHandler {
 }
 
 func (h *SleepHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "sleep")
 	if !ok {
 		return
 	}
@@ -102,7 +102,6 @@ func (h *SleepHandler) Update(w http.ResponseWriter, r *http.Request) {
 		"end":            "end_time",
 		"nap":            "nap",
 		"notes":          "notes",
-		"photo":          "photo",
 		"paused_seconds": "paused_seconds",
 	}
 	updates := filterAllowed(body, allowed)

@@ -21,7 +21,7 @@ func NewHeightHandler(db *sqlx.DB) *HeightHandler {
 }
 
 func (h *HeightHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "height")
 	if !ok {
 		return
 	}
@@ -89,7 +89,6 @@ func (h *HeightHandler) Update(w http.ResponseWriter, r *http.Request) {
 		"date":   "date",
 		"height": "height",
 		"notes":  "notes",
-		"photo":  "photo",
 	}
 	updates := filterAllowed(body, allowed)
 	if len(updates) == 0 {

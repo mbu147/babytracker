@@ -21,7 +21,7 @@ func NewTummyTimesHandler(db *sqlx.DB) *TummyTimesHandler {
 }
 
 func (h *TummyTimesHandler) List(w http.ResponseWriter, r *http.Request) {
-	accessible, ok := accessibleChildren(w, r, h.db)
+	accessible, ok := readableChildren(w, r, h.db, "tummy_times")
 	if !ok {
 		return
 	}
@@ -102,7 +102,6 @@ func (h *TummyTimesHandler) Update(w http.ResponseWriter, r *http.Request) {
 		"end":            "end_time",
 		"milestone":      "milestone",
 		"notes":          "notes",
-		"photo":          "photo",
 		"paused_seconds": "paused_seconds",
 	}
 	updates := filterAllowed(body, allowed)

@@ -24,6 +24,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/mbentancour/babytracker/internal/config"
 	"github.com/mbentancour/babytracker/internal/crypto"
+	"github.com/mbentancour/babytracker/internal/firstrun"
 	"github.com/mbentancour/babytracker/internal/middleware"
 	"github.com/mbentancour/babytracker/internal/models"
 	"github.com/mbentancour/babytracker/internal/pagination"
@@ -374,6 +375,7 @@ func (h *OIDCHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, flow.RedirectURL, oidcErrFailed)
 		return
 	}
+	audit(r, "signed in", "user_id", user.ID, "username", user.Username, "via", "oidc")
 	http.Redirect(w, r, appPath(flow.RedirectURL), http.StatusFound)
 }
 
@@ -517,12 +519,11 @@ func (h *OIDCHandler) resolveUser(id *oidcIdentity) (*models.User, string) {
 
 	// A fresh install's first account may come from the provider, as it
 	// would from /auth/register — and like it, it is always an admin.
-	count, err := models.CountUsers(h.db)
+	firstUser, err := firstrun.Pending(h.db, h.cfg.DataDir)
 	if err != nil {
 		slog.Error("oidc: count users", "error", err)
 		return nil, oidcErrFailed
 	}
-	firstUser := count == 0
 	if !firstUser && !oc.AutoProvision {
 		slog.Info("oidc: sign-in refused, no linked account and OIDC_AUTO_PROVISION is off",
 			"subject", id.Subject, "username", id.Username)
@@ -546,6 +547,7 @@ func (h *OIDCHandler) resolveUser(id *oidcIdentity) (*models.User, string) {
 		slog.Error("oidc: cannot create account", "username", id.Username, "error", err)
 		return nil, oidcErrFailed
 	}
+	firstrun.MarkDone(h.cfg.DataDir)
 	slog.Info("oidc: created account", "user_id", user.ID, "username", user.Username, "admin", isAdmin)
 	return user, ""
 }
@@ -613,5 +615,5 @@ func unusablePasswordHash() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return crypto.HashPassword(pw)
+	return crypto.HashPassword(context.Background(), pw)
 }

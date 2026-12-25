@@ -17,6 +17,24 @@ type APIToken struct {
 	CreatedAt   time.Time  `db:"created_at" json:"created_at"`
 }
 
+// What an API token may do, as stored in APIToken.Permissions. The token acts
+// as its owner, within this limit.
+const (
+	// TokenRead allows GET requests. Of the endpoints that administer the
+	// instance it reaches only the state of the backups.
+	TokenRead = "read"
+	// TokenReadWrite also allows the other methods: entries, children, tags
+	// and photos, starting a backup, and webhooks of its own.
+	TokenReadWrite = "read_write"
+	// TokenAdmin is everything the owner may do.
+	TokenAdmin = "admin"
+)
+
+// ValidTokenPermissions reports whether p is one of the Token* values.
+func ValidTokenPermissions(p string) bool {
+	return p == TokenRead || p == TokenReadWrite || p == TokenAdmin
+}
+
 type APITokenInput struct {
 	Name        string `json:"name"`
 	Permissions string `json:"permissions"`
@@ -55,9 +73,11 @@ func ListAPITokens(db *sqlx.DB, userID int) ([]APIToken, error) {
 	return tokens, nil
 }
 
-func DeleteAPIToken(db *sqlx.DB, id int, userID int) error {
-	_, err := db.Exec(`DELETE FROM api_tokens WHERE id = $1 AND user_id = $2`, id, userID)
-	return err
+// DeleteAPIToken removes one of a user's tokens and returns it, or nil when
+// the user has no token with that id.
+func DeleteAPIToken(db *sqlx.DB, id int, userID int) (*APIToken, error) {
+	var token APIToken
+	return removed(&token, db.Get(&token, `DELETE FROM api_tokens WHERE id = $1 AND user_id = $2 RETURNING *`, id, userID))
 }
 
 func UpdateAPITokenLastUsed(db *sqlx.DB, id int) error {
