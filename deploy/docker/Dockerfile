@@ -32,7 +32,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -o /babytracker ./cmd/babytracker/
 
 # Stage 3: Runtime
-FROM alpine:3.24
+FROM alpine:3.25
 # pg_dump + psql are used by the backup/restore code.
 # Alpine 3.24 includes postgresql18-client.
 RUN apk add --no-cache ca-certificates tzdata postgresql18-client && \
